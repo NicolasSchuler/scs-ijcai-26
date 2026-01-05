@@ -159,12 +159,12 @@ From the paper (Equation 4), the Dobrushin proxy measures worst-case coupling in
 
 $$\bar{\alpha}(\beta) = \max_{i} \sum_{j \neq i} \tanh(\beta \cdot B_{i,j})$$
 
-Where **B_ij** counts how many constraints involve both variables i and j.
+Where $B_{ij}$ counts how many constraints involve both variables $i$ and $j$.
 
 - **ᾱ < 1**: Contractive regime (Gibbs sampling mixes well)
 - **ᾱ ≥ 1**: Non-contractive regime (may have slow mixing)
 
-### Local Certificate Ingredients (V(S,λ), ‖M‖_w)
+### Local Certificate Ingredients (V(S,λ), weighted ‖M‖)
 
 For local targets (marginals on a subset **S**), the paper's local bound uses:
 
@@ -178,26 +178,26 @@ In `subset_marginal` runs, we compute these ingredients once per `(instance, bet
 SCS uses a bang-bang schedule that switches from exploration (k=1) to refinement (k=Δ):
 
 $$k(t) = \begin{cases}
-1 & \text{if } t < t_{\text{switch}} \\
-\Delta_i & \text{if } t \geq t_{\text{switch}}
+1 & \text{if } t < t_{\mathrm{switch}} \\
+\Delta_i & \text{if } t \geq t_{\mathrm{switch}}
 \end{cases}$$
 
 The switch point is computed as:
 
-$$t_{\text{switch}} = 1 - \text{exact\_frac}$$
+$$t_{\mathrm{switch}} = 1 - \mathrm{exact\_frac}$$
 
 Where:
 
-$$\text{exact\_frac} = \max\left(\text{FLOOR},\ \min\left(\text{cap},\ B \cdot \left(\frac{\beta_{\max}}{C \cdot \tau}\right)^E\right)\right)$$
+$$\mathrm{exact\_frac} = \max\left(\mathrm{FLOOR},\ \min\left(\mathrm{cap},\ B \cdot \left(\frac{\beta_{\max}}{C \cdot \tau}\right)^E\right)\right)$$
 
-$$\text{cap} = \text{CAP\_MIN} + (1 - \text{CAP\_MIN}) \cdot (1 - \tau)$$
+$$\mathrm{cap} = \mathrm{CAP\_MIN} + (1 - \mathrm{CAP\_MIN}) \cdot (1 - \tau)$$
 
 ### Quality and Cost Metrics
 
-- **Quality Ratio** = violations_SCS / violations_exact
+- **Quality Ratio** (`quality_ratio`) = (SCS violations) / (exact violations)
   - Target: ≤ 1.05 (at most 5% degradation)
 
-- **Cost Ratio** = constraint_checks_SCS / constraint_checks_exact
+- **Cost Ratio** (`cost_ratio`) = (SCS constraint checks) / (exact constraint checks)
   - Target: < 1.0 (computational savings)
 
 ---
@@ -368,7 +368,7 @@ uv run python -m final.evaluation.run_annealing --mode subset_marginal --regime-
 #### Output
 
 Results are saved to `subset_marginal_raw.jsonl` with fields including:
-- `tv_distance`: ||π_S(exact) - π̃_S(scs)||_TV
+- `tv_distance`: $\|\pi_S(\mathrm{exact}) - \tilde{\pi}_S(\mathrm{scs})\|_{\mathrm{TV}}$
 - `n_unique_configs_exact`, `n_unique_configs_scs`: Unique configurations seen
 - `overlap_fraction`: Fraction of configs in both chains
 - `subset_type`, `subset_id`, `subset_indices`: Subset identification
@@ -662,8 +662,8 @@ Each line in the output file is a JSON object:
 | `overlap_fraction` | float | Fraction of configs in both chains |
 | `lambda_value` | float \| null | Selected λ ∈ (0,1) used to compute local certificate ingredients |
 | `correlation_volume` | float \| null | Correlation volume V(S,λ) from the interaction graph |
-| `weighted_dobrushin_norm` | float \| null | Upper bound on ‖M‖_w via tanh(β·B_ij) |
-| `local_bound_prefactor` | float \| null | 2V(S,λ)/(1-‖M‖_w) if `weighted_dobrushin_norm < 1`, else null |
+| `weighted_dobrushin_norm` | float \| null | Upper bound on $\|M\|_{w}$ via $\tanh(\beta\,B_{ij})$ |
+| `local_bound_prefactor` | float \| null | $\frac{2V(S,\lambda)}{1-\|M\|_{w}}$ if `weighted_dobrushin_norm < 1`, else null |
 
 ---
 
