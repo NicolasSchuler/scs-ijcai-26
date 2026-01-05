@@ -1,0 +1,82 @@
+{
+  "theory_metrics": {
+    "tv_distance_scalar": 0.09999998658895493,
+    "tv_distance_tensor": 0.09999998658895493,
+    "variance_proxy_scalar": 0.21000000834465027,
+    "variance_proxy_tensor": 0.21000000834465027,
+    "integrated_distortion_tv": 0.4924701452255249,
+    "integrated_distortion_sigma": 0.109375,
+    "integrated_distortion_tensors_tv": 0.4924701452255249,
+    "integrated_distortion_tensors_sigma": 0.109375
+  },
+  "eps_loc": [
+    {
+      "instance_label": "NQ-20",
+      "beta": 2.0,
+      "k_fraction": 0.2,
+      "seed": 0,
+      "eps_loc_mean": 0.2414399762948354,
+      "eps_loc_std": 0.04390081117259382,
+      "sigma_i2_mean": 0.041385812250276405,
+      "n_contexts": 5,
+      "n_variables_per_context": 3
+    },
+    {
+      "instance_label": "NQ-20",
+      "beta": 2.0,
+      "k_fraction": 0.2,
+      "seed": 1,
+      "eps_loc_mean": 0.23055805961290995,
+      "eps_loc_std": 0.07500555764278859,
+      "sigma_i2_mean": 0.04470088481903076,
+      "n_contexts": 5,
+      "n_variables_per_context": 3
+    },
+    {
+      "instance_label": "NQ-20",
+      "beta": 2.0,
+      "k_fraction": 0.5,
+      "seed": 0,
+      "eps_loc_mean": 0.0691343257514139,
+      "eps_loc_std": 0.04185191474399353,
+      "sigma_i2_mean": 0.041385812250276405,
+      "n_contexts": 5,
+      "n_variables_per_context": 3
+    },
+    {
+      "instance_label": "NQ-20",
+      "beta": 2.0,
+      "k_fraction": 0.5,
+      "seed": 1,
+      "eps_loc_mean": 0.060654763411730525,
+      "eps_loc_std": 0.07170385037892764,
+      "sigma_i2_mean": 0.04470088481903076,
+      "n_contexts": 5,
+      "n_variables_per_context": 3
+    }
+  ],
+  "subset_marginal": [
+    {
+      "instance_label": "NQ-20",
+      "beta": 2.0,
+      "k_fraction": 0.2,
+      "seed": 0,
+      "subset_type": "row_band",
+      "subset_id": "0-9",
+      "subset_size": 200,
+      "tv_distance": 1.0,
+      "overlap_fraction": 0.0
+    },
+    {
+      "instance_label": "NQ-20",
+      "beta": 2.0,
+      "k_fraction": 0.2,
+      "seed": 0,
+      "subset_type": "row_band",
+      "subset_id": "10-19",
+      "subset_size": 200,
+      "tv_distance": 1.0,
+      "overlap_fraction": 0.0
+    }
+  ]
+}
