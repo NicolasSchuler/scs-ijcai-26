@@ -169,7 +169,7 @@ Where $B_{ij}$ counts how many constraints involve both variables $i$ and $j$.
 For local targets (marginals on a subset **S**), the paper's local bound uses:
 
 - **Correlation volume**: $V(S,\lambda)=\sum_{v}\lambda^{\mathrm{dist}_G(v,S)}$ where **G** is the interaction graph induced by **B**.
-- **Weighted Dobrushin norm**: $\|M\|_{w}=\max_i\sum_{j\neq i} c_{ij}\frac{w_j}{w_i}$ with $w_v=\lambda^{\mathrm{dist}_G(v,S)}$ and the computable upper bound $c_{ij}\le \tanh(\beta B_{ij})$.
+- **Weighted Dobrushin norm**: $\lVert M \rVert_{w}=\max_i\sum_{j\neq i} c_{ij}\frac{w_j}{w_i}$ with $w_v=\lambda^{\mathrm{dist}_G(v,S)}$ and the computable upper bound $c_{ij}\le \tanh(\beta B_{ij})$.
 
 In `subset_marginal` runs, we compute these ingredients once per `(instance, beta, subset)` (not per seed/k) and store them in the output JSONL (see `lambda_value`, `correlation_volume`, `weighted_dobrushin_norm`, `local_bound_prefactor`).
 
@@ -368,12 +368,12 @@ uv run python -m final.evaluation.run_annealing --mode subset_marginal --regime-
 #### Output
 
 Results are saved to `subset_marginal_raw.jsonl` with fields including:
-- `tv_distance`: $\|\pi_S(\mathrm{exact}) - \tilde{\pi}_S(\mathrm{scs})\|_{\mathrm{TV}}$
+- `tv_distance`: $\lVert \pi_S(\mathrm{exact}) - \tilde{\pi}_S(\mathrm{scs}) \rVert_{\mathrm{TV}}$
 - `n_unique_configs_exact`, `n_unique_configs_scs`: Unique configurations seen
 - `overlap_fraction`: Fraction of configs in both chains
 - `subset_type`, `subset_id`, `subset_indices`: Subset identification
 - `lambda_value`, `correlation_volume`, `weighted_dobrushin_norm`: local-bound ingredients (paper's local certificate)
-- `local_bound_prefactor`: $\frac{2V(S,\lambda)}{1-\|M\|_w}$ when `weighted_dobrushin_norm < 1` (else null)
+- `local_bound_prefactor`: $\frac{2V(S,\lambda)}{1-\lVert M \rVert_{w}}$ when `weighted_dobrushin_norm < 1` (else null)
 
 ---
 
@@ -662,8 +662,8 @@ Each line in the output file is a JSON object:
 | `overlap_fraction` | float | Fraction of configs in both chains |
 | `lambda_value` | float \| null | Selected λ ∈ (0,1) used to compute local certificate ingredients |
 | `correlation_volume` | float \| null | Correlation volume V(S,λ) from the interaction graph |
-| `weighted_dobrushin_norm` | float \| null | Upper bound on $\|M\|_{w}$ via $\tanh(\beta\,B_{ij})$ |
-| `local_bound_prefactor` | float \| null | $\frac{2V(S,\lambda)}{1-\|M\|_{w}}$ if `weighted_dobrushin_norm < 1`, else null |
+| `weighted_dobrushin_norm` | float \| null | Upper bound on $\lVert M \rVert_{w}$ via $\tanh(\beta\,B_{ij})$ |
+| `local_bound_prefactor` | float \| null | $\frac{2V(S,\lambda)}{1-\lVert M \rVert_{w}}$ if `weighted_dobrushin_norm < 1`, else null |
 
 ---
 
