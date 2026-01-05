@@ -27,6 +27,8 @@ This repository provides a complete, self-contained infrastructure for running t
 
 ### Prerequisites
 
+Requires **Python 3.13** or later.
+
 ```bash
 # Install uv if you don't have it
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -92,7 +94,7 @@ final/
 │   ├── subset_marginal_runner.py  # Subset-marginal Gibbs chains + TV distance
 │   └── run_ablations.py     # Standalone ablation studies script
 │
-└── tests/                   # Comprehensive test suite (~400 tests)
+└── tests/                   # Comprehensive test suite (467 tests)
     ├── conftest.py          # Shared fixtures
     ├── test_constants.py    # Parameter validation
     ├── test_schedule.py     # Schedule logic tests
@@ -239,6 +241,8 @@ uv run python -m final.evaluation.run_annealing --no-warmup
 | `nq-50` | N-Queens | n=50 | - | 50×50 board |
 
 #### Summarize Existing Results
+
+After running experiments, you can summarize the generated results:
 
 ```bash
 uv run python -m final.evaluation.run_annealing \

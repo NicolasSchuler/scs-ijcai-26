@@ -17,7 +17,7 @@ uv run python -m pytest final/tests/ -v
 uv run python -m pytest final/tests/test_schedule.py -v
 
 # Single test
-uv run python -m pytest final/tests/test_schedule.py::test_schedule_creation -v
+uv run python -m pytest final/tests/test_schedule.py::TestScheduleParamsComputation::test_beta_safe_formula -v
 ```
 
 ### Running Experiments
@@ -88,4 +88,8 @@ Schedule formula: `exact_frac = max(FLOOR, min(cap, B * (beta_max / (C * tau))^E
 
 ## Experiment Output
 
-Results are saved as JSONL files with one JSON object per run, containing metrics like `final_violations`, `total_constraint_checks`, `tau`, `t_switch`, `alpha_bar`, `tv_distance`, etc.
+Results are saved as JSONL files with one JSON object per run. Metrics vary by experiment mode:
+
+- **Annealing mode**: `final_violations`, `total_constraint_checks`, `tau`, `t_switch`, `schedule_type`
+- **Epsilon-local mode**: `eps_loc_mean`, `eps_loc_std`, `sigma_i2_mean`, `alpha_bar`, `tau`
+- **Subset-marginal mode**: `tv_distance`, `alpha_bar`, `subset_type`, `n_unique_configs_exact`
