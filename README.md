@@ -168,8 +168,8 @@ Where $B_{ij}$ counts how many constraints involve both variables $i$ and $j$.
 
 For local targets (marginals on a subset **S**), the paper's local bound uses:
 
-- **Correlation volume**: $$V(S,\lambda)=\sum_{v}\lambda^{\mathrm{dist}_G(v,S)}$$ where **G** is the interaction graph induced by **B**.
-- **Weighted Dobrushin norm**: $$\|M\|_{w}=\max_i\sum_{j\neq i} c_{ij}\frac{w_j}{w_i}$$ with $$w_v=\lambda^{\mathrm{dist}_G(v,S)}$$ and the computable upper bound $$c_{ij}\le \tanh(\beta B_{ij}).$$
+- **Correlation volume**: $V(S,\lambda)=\sum_{v}\lambda^{\mathrm{dist}_G(v,S)}$ where **G** is the interaction graph induced by **B**.
+- **Weighted Dobrushin norm**: $\|M\|_{w}=\max_i\sum_{j\neq i} c_{ij}\frac{w_j}{w_i}$ with $w_v=\lambda^{\mathrm{dist}_G(v,S)}$ and the computable upper bound $c_{ij}\le \tanh(\beta B_{ij})$.
 
 In `subset_marginal` runs, we compute these ingredients once per `(instance, beta, subset)` (not per seed/k) and store them in the output JSONL (see `lambda_value`, `correlation_volume`, `weighted_dobrushin_norm`, `local_bound_prefactor`).
 
@@ -373,7 +373,7 @@ Results are saved to `subset_marginal_raw.jsonl` with fields including:
 - `overlap_fraction`: Fraction of configs in both chains
 - `subset_type`, `subset_id`, `subset_indices`: Subset identification
 - `lambda_value`, `correlation_volume`, `weighted_dobrushin_norm`: local-bound ingredients (paper's local certificate)
-- `local_bound_prefactor`: $$\frac{2V(S,\lambda)}{1-\|M\|_w}$$ when `weighted_dobrushin_norm < 1` (else null)
+- `local_bound_prefactor`: $\frac{2V(S,\lambda)}{1-\|M\|_w}$ when `weighted_dobrushin_norm < 1` (else null)
 
 ---
 
