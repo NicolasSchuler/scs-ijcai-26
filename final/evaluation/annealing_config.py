@@ -41,7 +41,7 @@ class AnnealingRunResult:
     n: int
     beta_max: float
     seed: int
-    schedule_type: Literal["exact", "scs"]
+    schedule_type: str  # "exact", "scs", "scs-front", "const-avgk", "always-k1", "const-5%", "const-10%", "beta-squared"
 
     # Core metrics
     final_violations: float
@@ -51,7 +51,44 @@ class AnnealingRunResult:
 
     # Schedule info
     tau: float
-    t_switch: float | None = None  # Only for SCS
+    # Phase transition point: t_switch for "scs" (k=1→delta), exact_frac for "scs-front" (k=delta→1)
+    t_switch: float | None = None
+
+    # Metadata
+    timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
+
+    def to_dict(self) -> dict:
+        """Convert to JSON-serializable dict."""
+        return asdict(self)
+
+
+@dataclass
+class SensitivityRunResult:
+    """Result of a sensitivity analysis run."""
+
+    # Identification
+    instance_label: str
+    domain: str
+    n: int
+    beta_max: float
+    seed: int
+    schedule_type: str  # Always "scs" for sensitivity analysis
+
+    # Core metrics
+    final_violations: float
+    total_constraint_checks: int
+    time_sec: float
+    time_constraint_checks_sec: float
+
+    # Schedule info
+    tau: float
+
+    # Sensitivity parameter being varied (required fields before defaults)
+    param_name: str  # "B" or "f_min"
+    param_value: float
+
+    # Optional/default fields last
+    t_switch: float | None = None
 
     # Metadata
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())

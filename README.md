@@ -14,6 +14,8 @@ This repository provides a complete, self-contained infrastructure for running t
   - [ε_loc Validation](#epsilon-local-ε_loc-validation)
   - [Subset-Marginal Fidelity](#subset-marginal-fidelity)
   - [Ablation Studies](#ablation-studies)
+  - [Baseline Schedule Comparison](#baseline-schedule-comparison)
+  - [Sensitivity Analysis](#sensitivity-analysis)
   - [Programmatic Usage](#programmatic-usage)
 - [Configuration Reference](#configuration-reference)
 - [Output Formats](#output-formats)
@@ -92,7 +94,9 @@ final/
 │   ├── eps_loc_runner.py    # ε_loc execution logic
 │   ├── subset_marginal_config.py  # Subset-marginal dataclasses + subset generators
 │   ├── subset_marginal_runner.py  # Subset-marginal Gibbs chains + TV distance
-│   └── run_ablations.py     # Standalone ablation studies script
+│   ├── run_ablations.py     # Standalone ablation studies script
+│   ├── run_baselines.py     # Baseline schedule comparison experiments
+│   └── run_sensitivity.py   # Schedule parameter sensitivity analysis
 │
 └── tests/                   # Comprehensive test suite (467 tests)
     ├── conftest.py          # Shared fixtures
@@ -429,6 +433,124 @@ Results extend the standard ε_loc format with additional fields:
 
 ---
 
+### Baseline Schedule Comparison
+
+Compare SCS against alternative schedule designs to validate the bang-bang approach.
+
+#### Basic Usage
+
+```bash
+# Run all baseline schedules (8 schedules × 4 instances × 4 betas × 20 seeds)
+uv run python -m final.evaluation.run_baselines
+
+# Specific schedules only
+uv run python -m final.evaluation.run_baselines \
+  --schedules exact scs always-k1 const-10%
+
+# Specific instances and beta values
+uv run python -m final.evaluation.run_baselines \
+  --instances gc-100 sat-100 \
+  --beta-max 2 5 10 \
+  --seeds 10
+
+# Dry run to preview configuration
+uv run python -m final.evaluation.run_baselines --dry-run
+
+# Summarize existing results
+uv run python -m final.evaluation.run_baselines --summarize-only
+```
+
+#### Available Schedule Types
+
+| Schedule | Description | k(t) formula |
+|----------|-------------|--------------|
+| `exact` | Always exact (baseline) | k = Δ |
+| `scs` | Bang-bang adaptive (paper's method) | k = 1 if t < t_switch else Δ |
+| `scs-front` | Front-loaded exact phase | k = Δ if t < exact_frac else 1 |
+| `const-avgk` | Cost-matched constant | k = avg(SCS) for all t |
+| `always-k1` | Always stochastic | k = 1 |
+| `const-5%` | Constant 5% sampling | k = 0.05 × Δ |
+| `const-10%` | Constant 10% sampling | k = 0.10 × Δ |
+| `beta-squared` | Smooth β² ramp | k = ceil(Δ × (β_t / β_max)²) |
+
+#### CLI Parameters (run_baselines.py)
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `--instances` | all | Instance keys to evaluate |
+| `--schedules` | all 8 | Schedule types to compare |
+| `--beta-max` | 2 5 10 20 | Beta_max values |
+| `--seeds` | 20 | Random seeds per configuration |
+| `--device` | cpu | PyTorch device |
+| `--no-warmup` | - | Skip JIT warmup |
+| `--output-dir` | results/final_annealing | Output directory |
+| `--output-file` | baselines_raw.jsonl | Output filename |
+
+#### Output
+
+Results use the same JSONL format as annealing experiments with `schedule_type` indicating which baseline was used.
+
+---
+
+### Sensitivity Analysis
+
+Evaluate schedule robustness by varying key parameters (B and f_min) to show compute-quality tradeoff stability.
+
+#### Basic Usage
+
+```bash
+# Run sensitivity analysis for both B and f_min parameters
+uv run python -m final.evaluation.run_sensitivity
+
+# Vary only B parameter
+uv run python -m final.evaluation.run_sensitivity --param B
+
+# Vary only f_min (FLOOR) parameter
+uv run python -m final.evaluation.run_sensitivity --param f_min
+
+# Custom parameter values
+uv run python -m final.evaluation.run_sensitivity \
+  --param B \
+  --values 0.03 0.045 0.06 0.075
+
+# Specific instances
+uv run python -m final.evaluation.run_sensitivity \
+  --instances gc-100 sat-100 \
+  --beta-max 5 10
+
+# Dry run to preview configuration
+uv run python -m final.evaluation.run_sensitivity --dry-run
+```
+
+#### Parameters Varied
+
+| Parameter | Default | Values Tested | Effect |
+|-----------|---------|---------------|--------|
+| `B` | 0.045 | 0.030, 0.045, 0.060 | Controls exact_frac growth rate |
+| `f_min` (FLOOR) | 0.20 | 0.15, 0.20, 0.25 | Minimum exact phase allocation |
+
+#### CLI Parameters (run_sensitivity.py)
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `--param` | both | Parameter to vary: "B", "f_min", or "both" |
+| `--values` | see above | Custom values (only with single param) |
+| `--instances` | all | Instance keys to evaluate |
+| `--beta-max` | 2 5 10 20 | Beta_max values |
+| `--seeds` | 20 | Random seeds per configuration |
+| `--device` | cpu | PyTorch device |
+| `--output-dir` | results/final_annealing | Output directory |
+| `--output-file` | sensitivity_raw.jsonl | Output filename |
+
+#### Output
+
+Results are saved as JSONL with additional fields:
+- `param_name`: Which parameter was varied ("B" or "f_min")
+- `param_value`: The value used for this run
+- `t_switch`: Resulting switch point from varied parameters
+
+---
+
 ### Programmatic Usage
 
 For custom experiments or integration into larger pipelines:
@@ -742,6 +864,9 @@ uv run python -m pytest final/tests/test_eps_loc.py -v
 
 # Subset-marginal fidelity
 uv run python -m pytest final/tests/test_subset_marginal.py -v
+
+# Baseline schedules and sensitivity analysis
+uv run python -m pytest final/tests/test_baseline_runners.py -v
 ```
 
 ### Test Coverage by Module
@@ -756,6 +881,7 @@ uv run python -m pytest final/tests/test_subset_marginal.py -v
 | `evaluation/annealing_*` | `test_annealing.py` | Annealing runners, configs, I/O |
 | `evaluation/eps_loc_*` | `test_eps_loc.py` | ε_loc runners, ablation modes |
 | `evaluation/subset_marginal_*` | `test_subset_marginal.py` | Gibbs chains, marginals, TV distance |
+| `evaluation/run_baselines.py`, `run_sensitivity.py` | `test_baseline_runners.py` | Baseline schedules, sensitivity params |
 
 ---
 

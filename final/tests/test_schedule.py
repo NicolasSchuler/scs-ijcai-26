@@ -1,10 +1,24 @@
 # final/tests/test_schedule.py
-"""Tests for final/schedule.py - Bang-bang schedule implementation."""
+"""Tests for final/schedule.py - Bang-bang schedule implementation and baseline factories."""
 
 import math
 import pytest
-from final.schedule import ScheduleParams, create_schedule_fn, get_schedule_info
-from final.constants import C, E, B, CAP_MIN, FLOOR, BETA_CLIP_FACTOR
+from final.schedule import (
+    ScheduleParams,
+    create_schedule_fn,
+    get_schedule_info,
+    # Baseline schedule factories
+    create_exact_schedule,
+    create_front_loaded_schedule_fn,
+    create_cost_matched_constant_schedule_fn,
+    create_always_k1_schedule,
+    create_constant_fraction_schedule,
+    create_beta_squared_schedule,
+    create_beta_squared_calibrated_schedule_fn,
+    create_baseline_schedule,
+    BASELINE_SCHEDULE_TYPES,
+)
+from final.constants import C, E, B, CAP_MIN, FLOOR, BETA_CLIP_FACTOR, BETA_START
 
 
 class TestScheduleParamsComputation:
@@ -328,3 +342,306 @@ class TestScheduleConsistency:
         if params.t_switch < 0.99:
             t_refine = params.t_switch + (1.0 - params.t_switch) * 0.5
             assert fn(t_refine, delta) == delta
+
+
+# =============================================================================
+# BASELINE SCHEDULE FACTORY TESTS
+# =============================================================================
+
+
+class TestExactSchedule:
+    """Tests for create_exact_schedule baseline."""
+
+    def test_returns_callable(self):
+        """create_exact_schedule should return a callable."""
+        fn = create_exact_schedule()
+        assert callable(fn)
+
+    def test_always_returns_delta(self):
+        """Exact schedule should always return delta."""
+        fn = create_exact_schedule()
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0]:
+            for delta in [1, 5, 10, 50, 100]:
+                assert fn(t, delta) == delta
+
+    def test_delta_zero(self):
+        """Should handle delta=0."""
+        fn = create_exact_schedule()
+        assert fn(0.5, 0) == 0
+
+
+class TestAlwaysK1Schedule:
+    """Tests for create_always_k1_schedule baseline."""
+
+    def test_returns_callable(self):
+        """create_always_k1_schedule should return a callable."""
+        fn = create_always_k1_schedule()
+        assert callable(fn)
+
+    def test_always_returns_one(self):
+        """Always-k1 schedule should return 1 for delta > 0."""
+        fn = create_always_k1_schedule()
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0]:
+            for delta in [1, 5, 10, 50, 100]:
+                assert fn(t, delta) == 1
+
+    def test_delta_zero_returns_zero(self):
+        """Should return 0 when delta=0."""
+        fn = create_always_k1_schedule()
+        assert fn(0.5, 0) == 0
+
+
+class TestConstantFractionSchedule:
+    """Tests for create_constant_fraction_schedule baseline."""
+
+    def test_returns_callable(self):
+        """create_constant_fraction_schedule should return a callable."""
+        fn = create_constant_fraction_schedule(0.10)
+        assert callable(fn)
+
+    def test_five_percent_fraction(self):
+        """5% fraction should return correct k values."""
+        fn = create_constant_fraction_schedule(0.05)
+        # delta=100 -> k=5
+        assert fn(0.5, 100) == 5
+        # delta=50 -> k=2
+        assert fn(0.5, 50) == 2
+        # delta=10 -> k=0 -> clamped to 1
+        assert fn(0.5, 10) == 1
+
+    def test_ten_percent_fraction(self):
+        """10% fraction should return correct k values."""
+        fn = create_constant_fraction_schedule(0.10)
+        # delta=100 -> k=10
+        assert fn(0.5, 100) == 10
+        # delta=50 -> k=5
+        assert fn(0.5, 50) == 5
+
+    def test_minimum_k_is_one(self):
+        """k should never be less than 1 for delta > 1."""
+        fn = create_constant_fraction_schedule(0.01)  # 1%
+        # delta=10 -> 0.1 -> rounds to 0 -> clamp to 1
+        assert fn(0.5, 10) == 1
+
+    def test_delta_one_returns_one(self):
+        """Should return 1 when delta=1."""
+        fn = create_constant_fraction_schedule(0.05)
+        assert fn(0.5, 1) == 1
+
+    def test_invariant_to_t(self):
+        """Constant fraction should be independent of t."""
+        fn = create_constant_fraction_schedule(0.10)
+        delta = 100
+        k_values = [fn(t, delta) for t in [0.0, 0.25, 0.5, 0.75, 1.0]]
+        assert all(k == k_values[0] for k in k_values)
+
+
+class TestBetaSquaredSchedule:
+    """Tests for create_beta_squared_schedule baseline."""
+
+    def test_returns_callable(self):
+        """create_beta_squared_schedule should return a callable."""
+        fn = create_beta_squared_schedule(c=0.1, beta_max=10.0)
+        assert callable(fn)
+
+    def test_k_increases_with_t(self):
+        """k should increase with t (as beta increases)."""
+        fn = create_beta_squared_schedule(c=0.1, beta_max=10.0)
+        delta = 100
+        k_values = [fn(t, delta) for t in [0.0, 0.25, 0.5, 0.75, 1.0]]
+        for i in range(len(k_values) - 1):
+            assert k_values[i] <= k_values[i + 1]
+
+    def test_k_capped_at_delta(self):
+        """k should never exceed delta."""
+        fn = create_beta_squared_schedule(c=1.0, beta_max=10.0)  # Large c
+        delta = 10
+        for t in [0.0, 0.5, 1.0]:
+            assert fn(t, delta) <= delta
+
+    def test_k_at_least_one(self):
+        """k should be at least 1 for delta > 1."""
+        fn = create_beta_squared_schedule(c=0.001, beta_max=10.0)  # Small c
+        delta = 100
+        for t in [0.0, 0.5, 1.0]:
+            assert fn(t, delta) >= 1
+
+    def test_delta_one_returns_one(self):
+        """Should return 1 when delta=1."""
+        fn = create_beta_squared_schedule(c=0.1, beta_max=10.0)
+        assert fn(0.5, 1) == 1
+
+    def test_formula_correctness(self):
+        """Verify the formula k = min(delta, ceil(c * beta_t^2))."""
+        c, beta_max, beta_start = 0.1, 10.0, 0.1
+        fn = create_beta_squared_schedule(c=c, beta_max=beta_max, beta_start=beta_start)
+        delta = 100
+
+        for t in [0.0, 0.5, 1.0]:
+            beta_t = beta_start + t * (beta_max - beta_start)
+            expected = min(delta, max(1, int(math.ceil(c * beta_t * beta_t))))
+            assert fn(t, delta) == expected
+
+
+class TestCreateBaselineSchedule:
+    """Tests for the unified create_baseline_schedule factory."""
+
+    def test_all_types_registered(self):
+        """BASELINE_SCHEDULE_TYPES should contain expected types."""
+        expected = {
+            "exact",
+            "scs",
+            "scs-front",
+            "const-avgk",
+            "always-k1",
+            "const-5%",
+            "const-10%",
+            "beta-squared",
+        }
+        assert expected == set(BASELINE_SCHEDULE_TYPES)
+
+    @pytest.mark.parametrize("schedule_type", BASELINE_SCHEDULE_TYPES)
+    def test_all_types_create_callable(self, schedule_type):
+        """All schedule types should create callable functions."""
+        fn, t_switch = create_baseline_schedule(
+            schedule_type=schedule_type,
+            tau=0.33,
+            beta_max=10.0,
+        )
+        assert callable(fn)
+
+    def test_exact_returns_none_t_switch(self):
+        """Exact schedule should return None for t_switch."""
+        fn, t_switch = create_baseline_schedule("exact", tau=0.33, beta_max=10.0)
+        assert t_switch is None
+
+    def test_scs_returns_valid_t_switch(self):
+        """SCS schedule should return valid t_switch."""
+        fn, t_switch = create_baseline_schedule("scs", tau=0.33, beta_max=10.0)
+        assert t_switch is not None
+        assert 0.0 <= t_switch <= 1.0
+
+    def test_scs_front_returns_valid_t_switch(self):
+        """scs-front schedule should return valid t_switch."""
+        fn, t_switch = create_baseline_schedule("scs-front", tau=0.33, beta_max=10.0)
+        assert t_switch is not None
+        assert 0.0 <= t_switch <= 1.0
+
+    def test_const_avgk_returns_none_t_switch(self):
+        """const-avgk schedule should return None for t_switch."""
+        fn, t_switch = create_baseline_schedule("const-avgk", tau=0.33, beta_max=10.0)
+        assert t_switch is None
+
+    def test_always_k1_returns_none_t_switch(self):
+        """Always-k1 schedule should return None for t_switch."""
+        fn, t_switch = create_baseline_schedule("always-k1", tau=0.33, beta_max=10.0)
+        assert t_switch is None
+
+    def test_const_5_returns_none_t_switch(self):
+        """Const-5% schedule should return None for t_switch."""
+        fn, t_switch = create_baseline_schedule("const-5%", tau=0.33, beta_max=10.0)
+        assert t_switch is None
+
+    def test_const_10_returns_none_t_switch(self):
+        """Const-10% schedule should return None for t_switch."""
+        fn, t_switch = create_baseline_schedule("const-10%", tau=0.33, beta_max=10.0)
+        assert t_switch is None
+
+    def test_beta_squared_returns_none_t_switch(self):
+        """Beta-squared schedule should return None for t_switch."""
+        fn, t_switch = create_baseline_schedule("beta-squared", tau=0.33, beta_max=10.0)
+        assert t_switch is None
+
+    def test_unknown_type_raises_error(self):
+        """Unknown schedule type should raise ValueError."""
+        with pytest.raises(ValueError, match="Unknown schedule type"):
+            create_baseline_schedule("unknown-schedule", tau=0.33, beta_max=10.0)
+
+    @pytest.mark.parametrize("schedule_type", BASELINE_SCHEDULE_TYPES)
+    def test_k_in_valid_range(self, schedule_type):
+        """All schedules should return k in [1, delta] for delta > 1."""
+        fn, _ = create_baseline_schedule(
+            schedule_type=schedule_type,
+            tau=0.33,
+            beta_max=10.0,
+        )
+        delta = 50
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0]:
+            k = fn(t, delta)
+            assert 1 <= k <= delta, f"{schedule_type} at t={t}: k={k} not in [1, {delta}]"
+
+
+class TestBaselineScheduleComparison:
+    """Tests comparing different baseline schedules."""
+
+    def test_exact_always_max(self):
+        """Exact should always return delta (maximum)."""
+        fn_exact, _ = create_baseline_schedule("exact", tau=0.33, beta_max=10.0)
+        fn_scs, _ = create_baseline_schedule("scs", tau=0.33, beta_max=10.0)
+        delta = 50
+
+        for t in [0.0, 0.5, 1.0]:
+            assert fn_exact(t, delta) >= fn_scs(t, delta)
+
+    def test_always_k1_always_min(self):
+        """Always-k1 should always return 1 (minimum for delta > 0)."""
+        fn_k1, _ = create_baseline_schedule("always-k1", tau=0.33, beta_max=10.0)
+        fn_scs, _ = create_baseline_schedule("scs", tau=0.33, beta_max=10.0)
+        delta = 50
+
+        for t in [0.0, 0.5, 1.0]:
+            assert fn_k1(t, delta) <= fn_scs(t, delta)
+
+    def test_const_10_greater_than_const_5(self):
+        """Const-10% should return >= const-5%."""
+        fn_5, _ = create_baseline_schedule("const-5%", tau=0.33, beta_max=10.0)
+        fn_10, _ = create_baseline_schedule("const-10%", tau=0.33, beta_max=10.0)
+        delta = 100
+
+        for t in [0.0, 0.5, 1.0]:
+            assert fn_10(t, delta) >= fn_5(t, delta)
+
+    def test_scs_bang_bang_behavior(self):
+        """SCS should exhibit bang-bang behavior."""
+        tau, beta_max = 0.33, 10.0
+        fn, t_switch = create_baseline_schedule("scs", tau=tau, beta_max=beta_max)
+        delta = 50
+
+        # Before switch: k=1
+        if t_switch > 0.1:
+            assert fn(t_switch * 0.5, delta) == 1
+
+        # After switch: k=delta
+        if t_switch < 0.9:
+            assert fn((t_switch + 1.0) / 2, delta) == delta
+
+    def test_scs_front_is_front_loaded(self):
+        """scs-front should allocate exact updates early and stochastic late."""
+        tau, beta_max = 0.33, 10.0
+        fn, t_switch = create_baseline_schedule("scs-front", tau=tau, beta_max=beta_max)
+        assert t_switch is not None
+        delta = 50
+
+        if t_switch > 0.1:
+            assert fn(t_switch * 0.5, delta) == delta
+        if t_switch < 0.9:
+            assert fn((t_switch + 1.0) / 2, delta) == 1
+
+    def test_const_avgk_matches_scs_average_k(self):
+        """const-avgk should match the time-average k of SCS for each delta."""
+        tau, beta_max = 0.33, 10.0
+        params = ScheduleParams(tau=tau, beta_max=beta_max)
+        fn_const, _ = create_baseline_schedule("const-avgk", tau=tau, beta_max=beta_max)
+
+        delta = 51
+        expected_float = 1.0 + params.exact_frac * (delta - 1)
+        expected = int(math.floor(expected_float + 0.5))
+        expected = max(1, min(delta, expected))
+
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0]:
+            assert fn_const(t, delta) == expected
+
+    def test_beta_squared_reaches_exact_at_end(self):
+        """beta-squared should reach exact updates at t=1."""
+        fn, _ = create_baseline_schedule("beta-squared", tau=0.33, beta_max=10.0)
+        assert fn(1.0, 50) == 50
