@@ -170,9 +170,12 @@ Examples (eps_loc mode):
     # Mode selection
     parser.add_argument(
         "--mode",
-        choices=["annealing", "eps_loc", "subset_marginal"],
+        choices=["annealing", "eps_loc", "subset_marginal", "mc_sensitivity"],
         default="annealing",
-        help="Experiment mode: annealing (default), eps_loc for H1/H2 validation, or subset_marginal for local fidelity",
+        help=(
+            "Experiment mode: annealing (default), eps_loc for H1/H2 validation, "
+            "subset_marginal for local fidelity, or mc_sensitivity for MC integration sensitivity"
+        ),
     )
 
     # Instance selection (will be validated based on mode)
@@ -400,6 +403,40 @@ Examples (eps_loc mode):
         help="Seeds per configuration for subset_marginal mode. Default: 5",
     )
 
+    # ==========================================================================
+    # MC Sensitivity mode specific arguments
+    # ==========================================================================
+    parser.add_argument(
+        "--r-values",
+        nargs="+",
+        type=int,
+        default=None,  # Will use DEFAULT_R_VALUES if not specified
+        metavar="R",
+        dest="r_values",
+        help="R (n_minibatches) values to test for MC sensitivity. Default: [25, 50, 100, 200]",
+    )
+    parser.add_argument(
+        "--mc-sens-contexts",
+        type=int,
+        default=20,
+        dest="mc_sens_n_contexts",
+        help="Number of cached contexts for MC sensitivity mode. Default: 20",
+    )
+    parser.add_argument(
+        "--mc-sens-vars-per-context",
+        type=int,
+        default=5,
+        dest="mc_sens_n_vars_per_context",
+        help="Variables per context for MC sensitivity mode. Default: 5",
+    )
+    parser.add_argument(
+        "--mc-sens-seeds",
+        type=int,
+        default=3,
+        dest="mc_sens_eps_loc_seeds",
+        help="Eps_loc seeds (variable selection) for MC sensitivity mode. Default: 3",
+    )
+
     return parser
 
 
@@ -452,6 +489,8 @@ def main() -> int:
         return _run_eps_loc_mode(args)
     elif args.mode == "subset_marginal":
         return _run_subset_marginal_mode(args)
+    elif args.mode == "mc_sensitivity":
+        return _run_mc_sensitivity_mode(args)
     else:
         return _run_annealing_mode(args)
 
@@ -995,6 +1034,128 @@ def _print_subset_marginal_config(
                 beta_str = f"[{', '.join(f'{b:.6f}' for b in betas)}]"
             print(f"    Regime I betas ({len(betas)}): {beta_str}")
     print("=" * 60)
+
+
+def _run_mc_sensitivity_mode(args: argparse.Namespace) -> int:
+    """Run MC integration sensitivity experiments.
+
+    Quantifies how sensitive eps_loc is to the Monte Carlo sample size R (n_minibatches).
+    Addresses reviewer question: "Is R=100 enough? How large is the MC error in P̃_i?"
+    """
+    from .mc_sensitivity_config import (
+        DEFAULT_MC_SENS_K_FRACTIONS,
+        DEFAULT_R_VALUES,
+        MC_SENS_INSTANCES,
+    )
+    from .mc_sensitivity_runner import (
+        load_mc_sensitivity_results,
+        print_mc_sensitivity_summary,
+        run_mc_sensitivity_experiments,
+    )
+
+    # Set default instances if not specified
+    if args.instances is None:
+        args.instances = list(MC_SENS_INSTANCES.keys())
+
+    # Validate instances
+    unknown = set(args.instances) - set(MC_SENS_INSTANCES.keys())
+    if unknown:
+        print(f"Error: Unknown instances for mc_sensitivity mode: {unknown}")
+        print(f"Available: {list(MC_SENS_INSTANCES.keys())}")
+        return 1
+
+    # Set defaults
+    r_values = args.r_values if args.r_values else DEFAULT_R_VALUES
+    k_fractions = args.k_fractions if args.k_fractions else DEFAULT_MC_SENS_K_FRACTIONS
+
+    # Use global betas if specified, otherwise None to use per-instance betas
+    betas = args.betas
+
+    # Handle summarize-only mode
+    if args.summarize_only:
+        filepath = Path(args.summarize_only)
+        if not filepath.exists():
+            print(f"Error: File not found: {filepath}")
+            return 1
+        results = load_mc_sensitivity_results(filepath)
+        print_mc_sensitivity_summary(results)
+        return 0
+
+    # Print configuration
+    print("=" * 60)
+    print("MC Sensitivity Experiment Configuration")
+    print("=" * 60)
+    print(f"Mode: mc_sensitivity (MC integration sensitivity)")
+    print(f"Device: {args.device}")
+    print(f"Output: {args.output_dir}/{args.output_file}")
+    print(f"Workers: {args.n_workers}")
+    print()
+    print(f"Instances: {args.instances}")
+    print(f"R values (n_minibatches): {r_values}")
+    print(f"k fractions: {k_fractions}")
+    print(f"Betas: {betas if betas else 'per-instance defaults'}")
+    print(f"Contexts per (instance, beta): {args.mc_sens_n_contexts}")
+    print(f"Variables per context: {args.mc_sens_n_vars_per_context}")
+    print(f"Eps_loc seeds: {args.mc_sens_eps_loc_seeds}")
+    print()
+
+    n_instances = len(args.instances)
+    n_r = len(r_values)
+    n_k = len(k_fractions)
+    n_seeds = args.mc_sens_eps_loc_seeds
+    # Estimate betas per instance
+    if betas:
+        n_betas = len(betas)
+    else:
+        # Count per-instance betas
+        n_betas = sum(len(MC_SENS_INSTANCES[k].betas) for k in args.instances)
+    total = n_instances * n_betas * n_k * n_r * n_seeds if betas else n_betas * n_k * n_r * n_seeds
+    print(f"Total configurations: ~{total}")
+    print("=" * 60)
+
+    if args.dry_run:
+        print("Dry run - not executing experiments.")
+        return 0
+
+    # Construct output path
+    output_path = Path(args.output_dir)
+    if args.output_file == "anneal_raw.jsonl":  # default
+        output_file = "eps_loc_mc_sensitivity_raw.jsonl"
+    else:
+        output_file = args.output_file
+    output_path = output_path / output_file
+
+    try:
+        results = run_mc_sensitivity_experiments(
+            instances=args.instances,
+            betas=betas,
+            k_fractions=k_fractions,
+            r_values=r_values,
+            device=args.device,
+            output_path=output_path,
+            n_contexts=args.mc_sens_n_contexts,
+            n_vars_per_context=args.mc_sens_n_vars_per_context,
+            eps_loc_seeds=args.mc_sens_eps_loc_seeds,
+            skip_completed=True,
+            n_workers=args.n_workers,
+        )
+    except KeyboardInterrupt:
+        print("\nExperiment interrupted by user.")
+        print(f"Partial results saved to: {output_path}")
+        return 130
+    except Exception as e:
+        print(f"\nError: {e}")
+        import traceback
+        traceback.print_exc()
+        return 1
+
+    # Print summary
+    print(f"\n{'='*60}")
+    print(f"Complete! {len(results)} new results")
+    print(f"Output: {output_path}")
+    print_mc_sensitivity_summary(results)
+
+    return 0
 
 
 if __name__ == "__main__":
