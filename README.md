@@ -16,6 +16,7 @@ This repository provides a complete, self-contained infrastructure for running t
   - [Ablation Studies](#ablation-studies)
   - [Baseline Schedule Comparison](#baseline-schedule-comparison)
   - [Sensitivity Analysis](#sensitivity-analysis)
+  - [MC Sensitivity Analysis](#mc-sensitivity-analysis)
   - [Programmatic Usage](#programmatic-usage)
 - [Configuration Reference](#configuration-reference)
 - [Output Formats](#output-formats)
@@ -94,11 +95,13 @@ final/
 │   ├── eps_loc_runner.py    # ε_loc execution logic
 │   ├── subset_marginal_config.py  # Subset-marginal dataclasses + subset generators
 │   ├── subset_marginal_runner.py  # Subset-marginal Gibbs chains + TV distance
+│   ├── mc_sensitivity_config.py   # MC sensitivity instance configs
+│   ├── mc_sensitivity_runner.py   # MC R-value sensitivity experiments
 │   ├── run_ablations.py     # Standalone ablation studies script
 │   ├── run_baselines.py     # Baseline schedule comparison experiments
 │   └── run_sensitivity.py   # Schedule parameter sensitivity analysis
 │
-└── tests/                   # Comprehensive test suite (467 tests)
+└── tests/                   # Comprehensive test suite (629 tests)
     ├── conftest.py          # Shared fixtures
     ├── test_constants.py    # Parameter validation
     ├── test_schedule.py     # Schedule logic tests
@@ -107,7 +110,9 @@ final/
     ├── test_diagnostics.py  # Structural metric tests
     ├── test_annealing.py    # Annealing experiment tests
     ├── test_eps_loc.py      # ε_loc experiment tests (incl. ablation modes)
-    └── test_subset_marginal.py  # Subset-marginal fidelity tests
+    ├── test_subset_marginal.py    # Subset-marginal fidelity tests
+    ├── test_baseline_runners.py   # Baseline and sensitivity tests
+    └── test_mc_sensitivity.py     # MC R-value sensitivity tests
 ```
 
 ### Public API Summary
@@ -421,9 +426,16 @@ uv run python -m final.evaluation.run_ablations --device cuda
 | `--k-fractions` | 0.1 0.3 0.5 1.0 | k/Δ ratios to test |
 | `--modes` | wor_shared wr_shared wor_per_candidate | Ablation modes |
 | `--n-seeds` | 5 | Random seeds per config |
-| `--n-minibatches` | 100 | MC samples for ε_loc |
-| `--n-contexts` | 50 | Reference states |
+| `--n-minibatches` | 50 | MC samples for ε_loc |
+| `--n-contexts` | 20 | Reference states |
+| `--n-vars-per-context` | 5 | Variables per context |
+| `--n-burnin-sweeps` | 100 | Burn-in sweeps for Gibbs chain |
+| `--n-spacing-sweeps` | 10 | Spacing between context samples |
 | `--device` | cpu | PyTorch device |
+| `--dry-run` | - | Print config without running |
+| `--no-skip-completed` | - | Re-run completed configurations |
+| `--output-dir` | results/final_annealing | Output directory |
+| `--output-file` | ablations_raw.jsonl | Output filename |
 
 #### Output
 
@@ -479,10 +491,15 @@ uv run python -m final.evaluation.run_baselines --summarize-only
 |-----------|---------|-------------|
 | `--instances` | all | Instance keys to evaluate |
 | `--schedules` | all 8 | Schedule types to compare |
-| `--beta-max` | 2 5 10 20 | Beta_max values |
+| `--beta-max` | 1.0 2.0 5.0 10.0 | Beta_max values |
 | `--seeds` | 20 | Random seeds per configuration |
+| `--n-sweeps` | 300 | Gibbs sweeps per run |
+| `--n-particles` | 32 | Parallel chains |
+| `--n-workers` | 1 | Parallel worker processes |
 | `--device` | cpu | PyTorch device |
 | `--no-warmup` | - | Skip JIT warmup |
+| `--dry-run` | - | Print config without running |
+| `--summarize-only` | - | Summarize existing results only |
 | `--output-dir` | results/final_annealing | Output directory |
 | `--output-file` | baselines_raw.jsonl | Output filename |
 
@@ -536,9 +553,15 @@ uv run python -m final.evaluation.run_sensitivity --dry-run
 | `--param` | both | Parameter to vary: "B", "f_min", or "both" |
 | `--values` | see above | Custom values (only with single param) |
 | `--instances` | all | Instance keys to evaluate |
-| `--beta-max` | 2 5 10 20 | Beta_max values |
+| `--beta-max` | 1.0 2.0 5.0 10.0 | Beta_max values |
 | `--seeds` | 20 | Random seeds per configuration |
+| `--n-sweeps` | 300 | Gibbs sweeps per run |
+| `--n-particles` | 32 | Parallel chains |
+| `--n-workers` | 1 | Parallel worker processes |
 | `--device` | cpu | PyTorch device |
+| `--no-warmup` | - | Skip JIT warmup |
+| `--dry-run` | - | Print config without running |
+| `--summarize-only` | - | Summarize existing results only |
 | `--output-dir` | results/final_annealing | Output directory |
 | `--output-file` | sensitivity_raw.jsonl | Output filename |
 
@@ -548,6 +571,52 @@ Results are saved as JSONL with additional fields:
 - `param_name`: Which parameter was varied ("B" or "f_min")
 - `param_value`: The value used for this run
 - `t_switch`: Resulting switch point from varied parameters
+
+---
+
+### MC Sensitivity Analysis
+
+Evaluate how sensitive ε_loc is to the Monte Carlo sample size R (n_minibatches). This addresses the question: "Is R=100 enough? How large is the MC error in P̃_i?"
+
+#### Basic Usage
+
+```bash
+# Run MC sensitivity analysis (varies R values)
+uv run python -m final.evaluation.run_annealing --mode mc_sensitivity
+
+# Custom R values and instances
+uv run python -m final.evaluation.run_annealing --mode mc_sensitivity \
+  --instances gc-50 sat-40 \
+  --r-values 25 50 100 200
+
+# Preview configuration
+uv run python -m final.evaluation.run_annealing --mode mc_sensitivity --dry-run
+```
+
+#### Available Instances (mc_sensitivity)
+
+| Key | Domain | Size | Beta | Description |
+|-----|--------|------|------|-------------|
+| `gc-50` | Graph Coloring | n=50 | 5.0 | 50-node graph, 3 colors |
+| `sat-40` | 3-SAT | n=40 | 2.0 | 40 variables |
+| `nq-20` | N-Queens | n=20 | 2.0 | 20×20 board |
+| `sudoku-4` | Sudoku | n=2 | 5.0 | 4×4 grid |
+
+#### CLI Parameters (mc_sensitivity mode)
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `--r-values` | 25 50 100 200 | R (n_minibatches) values to test |
+| `--k-fractions` | 0.02 0.05 0.1 0.2 | k/Δ fractions |
+| `--mc-sens-contexts` | 20 | Cached contexts per (instance, beta) |
+| `--mc-sens-vars-per-context` | 5 | Variables per context |
+| `--mc-sens-seeds` | 3 | Seeds for variable selection |
+
+#### Output
+
+Results are saved with additional fields:
+- `r_value`: The R (n_minibatches) value tested
+- `context_cache_hash`: Hash identifying the cached contexts used
 
 ---
 
@@ -867,6 +936,9 @@ uv run python -m pytest final/tests/test_subset_marginal.py -v
 
 # Baseline schedules and sensitivity analysis
 uv run python -m pytest final/tests/test_baseline_runners.py -v
+
+# MC sensitivity (R-value experiments)
+uv run python -m pytest final/tests/test_mc_sensitivity.py -v
 ```
 
 ### Test Coverage by Module
@@ -882,6 +954,7 @@ uv run python -m pytest final/tests/test_baseline_runners.py -v
 | `evaluation/eps_loc_*` | `test_eps_loc.py` | ε_loc runners, ablation modes |
 | `evaluation/subset_marginal_*` | `test_subset_marginal.py` | Gibbs chains, marginals, TV distance |
 | `evaluation/run_baselines.py`, `run_sensitivity.py` | `test_baseline_runners.py` | Baseline schedules, sensitivity params |
+| `evaluation/mc_sensitivity_*` | `test_mc_sensitivity.py` | MC R-value sensitivity, context caching |
 
 ---
 

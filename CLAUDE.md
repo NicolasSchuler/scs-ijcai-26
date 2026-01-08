@@ -43,6 +43,9 @@ uv run python -m final.evaluation.run_baselines --instances gc-100 sat-100 --sch
 # Sensitivity analysis (B and f_min parameters)
 uv run python -m final.evaluation.run_sensitivity --param B --values 0.03 0.045 0.06
 
+# MC sensitivity (R-value impact on eps_loc)
+uv run python -m final.evaluation.run_annealing --mode mc_sensitivity
+
 # Dry run (preview without execution)
 uv run python -m final.evaluation.run_annealing --dry-run
 ```
@@ -63,7 +66,7 @@ ruff format .
   - `domains.py` - Model creation and tau computation
   - `test_harness.py` - Core Gibbs sampling execution engine
   - `diagnostics.py` - Structural metrics (alpha_bar, overlap matrix)
-  - `evaluation/` - Experiment runners (annealing, eps_loc, subset_marginal, ablations, baselines, sensitivity)
+  - `evaluation/` - Experiment runners (annealing, eps_loc, subset_marginal, ablations, baselines, sensitivity, mc_sensitivity)
   - `tests/` - Comprehensive test suite
 
 - **`shared/`** - Shared utilities across domains
@@ -101,3 +104,4 @@ Results are saved as JSONL files with one JSON object per run. Metrics vary by e
 - **Subset-marginal mode**: `tv_distance`, `alpha_bar`, `subset_type`, `n_unique_configs_exact`
 - **Baseline mode**: Same as annealing, with `schedule_type` identifying the baseline (e.g., `exact`, `scs`, `always-k1`, `const-10%`)
 - **Sensitivity mode**: Annealing fields plus `param_name`, `param_value` for the varied parameter
+- **MC sensitivity mode**: `eps_loc_*` fields plus `r_value` (n_minibatches tested), `context_cache_hash`
