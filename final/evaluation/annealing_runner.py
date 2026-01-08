@@ -5,10 +5,15 @@ Core execution logic for comparing exact vs SCS annealing schedules.
 """
 from __future__ import annotations
 
+import fcntl
 import json
+import multiprocessing as mp
+import os
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Any, Callable, Literal
 
 import torch
 
@@ -24,6 +29,83 @@ from .annealing_config import (
 )
 
 
+# =============================================================================
+# Parallelization Support
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class _AnnealingTask:
+    """Immutable task definition for parallel workers."""
+
+    # Instance identification
+    instance_label: str
+    domain: str
+    n: int
+    inst_params: tuple[tuple[str, Any], ...]  # Frozen dict as tuples
+
+    # Task parameters
+    beta_max: float
+    seed: int
+    schedule_type: Literal["exact", "scs"]
+    tau: float
+
+    # Run parameters
+    n_sweeps: int
+    n_particles: int
+
+
+def _annealing_worker(
+    task: _AnnealingTask,
+    device: str,
+) -> AnnealingRunResult:
+    """Worker function for parallel execution.
+
+    Reconstructs InstanceConfig and delegates to _run_single().
+    """
+    # Reconstruct InstanceConfig from task fields
+    inst = InstanceConfig(
+        domain=task.domain,
+        n=task.n,
+        label=task.instance_label,
+        params=dict(task.inst_params),
+    )
+
+    # _run_single() handles seeding, schedule creation, and result building
+    return _run_single(
+        inst=inst,
+        beta_max=task.beta_max,
+        seed=task.seed,
+        schedule_type=task.schedule_type,
+        tau=task.tau,
+        device=device,
+        n_sweeps=task.n_sweeps,
+        n_particles=task.n_particles,
+    )
+
+
+def _append_result_locked(result: AnnealingRunResult, path: Path) -> None:
+    """Append result to JSONL with file locking for multi-process safety.
+
+    Uses fcntl.flock() for advisory locking (POSIX systems).
+    Includes os.fsync() for durability guarantees on crash.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            f.write(json.dumps(result.to_dict()) + "\n")
+            f.flush()
+            os.fsync(f.fileno())  # Ensure data is written to disk
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+# =============================================================================
+# Public API
+# =============================================================================
+
+
 def run_annealing_comparison(
     instances: list[str],
     beta_max_values: list[float],
@@ -34,6 +116,7 @@ def run_annealing_comparison(
     n_sweeps: int = N_SWEEPS,
     n_particles: int = N_PARTICLES,
     progress_callback: Callable[[str], None] | None = None,
+    n_workers: int = 1,
 ) -> list[AnnealingRunResult]:
     """
     Run full annealing experiment with progress tracking.
@@ -50,6 +133,7 @@ def run_annealing_comparison(
         n_sweeps: Number of Gibbs sweeps per run
         n_particles: Number of parallel chains
         progress_callback: Optional callback for progress messages
+        n_workers: Number of parallel worker processes. Default 1 (sequential).
 
     Returns:
         List of all run results (exact + SCS)
@@ -77,6 +161,7 @@ def run_annealing_comparison(
         n_sweeps=n_sweeps,
         n_particles=n_particles,
         progress_callback=progress_callback,
+        n_workers=n_workers,
     )
 
 
@@ -90,6 +175,7 @@ def run_annealing_with_configs(
     n_sweeps: int = N_SWEEPS,
     n_particles: int = N_PARTICLES,
     progress_callback: Callable[[str], None] | None = None,
+    n_workers: int = 1,
 ) -> list[AnnealingRunResult]:
     """
     Run annealing experiment with explicit InstanceConfig objects.
@@ -107,6 +193,8 @@ def run_annealing_with_configs(
         n_sweeps: Number of Gibbs sweeps per run
         n_particles: Number of parallel chains
         progress_callback: Optional callback for progress messages
+        n_workers: Number of parallel worker processes. Default 1 (sequential).
+            When > 1, tasks are distributed across workers using ProcessPoolExecutor.
 
     Returns:
         List of all run results (exact + SCS)
@@ -120,7 +208,7 @@ def run_annealing_with_configs(
         else:
             print(msg)
 
-    results = []
+    results: list[AnnealingRunResult] = []
     run_idx = 0
     t_start = time.perf_counter()
 
@@ -130,46 +218,132 @@ def run_annealing_with_configs(
         _run_warmup(configs, device, n_particles)
         log("Warmup complete.")
 
-    for inst in configs:
-        log(f"\n{'='*60}")
-        log(f"Instance: {inst.label} (domain={inst.domain}, n={inst.n})")
-        log(f"{'='*60}")
+    # GPU memory warning for parallel execution
+    if n_workers > 1 and device == "cuda":
+        log(
+            "WARNING: Using multiple workers with CUDA. Each worker creates its own "
+            "model on GPU, which may exhaust GPU memory. Consider using --device cpu "
+            "or --n-workers 1 if you encounter memory issues."
+        )
 
-        tau = get_tau(inst.domain, inst.n, **inst.params)
-        log(f"Computed tau = {tau:.4f}")
+    # Create executor once (hoisted outside loops to avoid ~150ms overhead)
+    executor = None
+    if n_workers > 1:
+        mp_context = mp.get_context("spawn")
+        executor = ProcessPoolExecutor(max_workers=n_workers, mp_context=mp_context)
 
-        for beta_max in beta_max_values:
-            # Run exact baseline
-            log(f"\n  beta_max={beta_max:.1f} - Running exact baseline...")
-            for seed in range(n_seeds):
-                key = (inst.label, beta_max, seed, "exact")
-                if key in completed:
+    try:
+        for inst in configs:
+            log(f"\n{'='*60}")
+            log(f"Instance: {inst.label} (domain={inst.domain}, n={inst.n})")
+            log(f"{'='*60}")
+
+            tau = get_tau(inst.domain, inst.n, **inst.params)
+            log(f"Computed tau = {tau:.4f}")
+
+            # Build task list for this instance (all betas × seeds × schedule_types)
+            tasks: list[_AnnealingTask] = []
+            skipped = 0
+            for beta_max in beta_max_values:
+                for seed in range(n_seeds):
+                    for schedule_type in ["exact", "scs"]:
+                        key = (inst.label, beta_max, seed, schedule_type)
+                        if key in completed:
+                            skipped += 1
+                            run_idx += 1
+                            continue
+
+                        tasks.append(
+                            _AnnealingTask(
+                                instance_label=inst.label,
+                                domain=inst.domain,
+                                n=inst.n,
+                                inst_params=tuple(inst.params.items()),
+                                beta_max=beta_max,
+                                seed=seed,
+                                schedule_type=schedule_type,
+                                tau=tau,
+                                n_sweeps=n_sweeps,
+                                n_particles=n_particles,
+                            )
+                        )
+
+            if not tasks:
+                log(f"  All {skipped} configs already completed")
+                continue
+
+            log(
+                f"  Processing {len(tasks)} tasks"
+                + (f" ({skipped} skipped)" if skipped else "")
+            )
+
+            # Execute tasks (parallel or sequential)
+            if executor is not None:
+                # Parallel execution
+                futures = {
+                    executor.submit(_annealing_worker, task, device): task
+                    for task in tasks
+                }
+                for future in as_completed(futures):
+                    task = futures[future]
+                    try:
+                        result = future.result()
+                        _append_result_locked(result, output_path)
+                        results.append(result)
+                        run_idx += 1
+                        _print_progress(
+                            run_idx,
+                            total_runs,
+                            task.instance_label,
+                            task.beta_max,
+                            task.schedule_type,
+                            t_start,
+                        )
+                    except Exception as e:
+                        log(
+                            f"ERROR: {task.instance_label} β={task.beta_max} "
+                            f"seed={task.seed} {task.schedule_type}: {e}"
+                        )
+                        run_idx += 1
+            else:
+                # Sequential execution (preserve existing behavior)
+                for task in tasks:
+                    inst_config = InstanceConfig(
+                        domain=task.domain,
+                        n=task.n,
+                        label=task.instance_label,
+                        params=dict(task.inst_params),
+                    )
+                    result = _run_single(
+                        inst_config,
+                        task.beta_max,
+                        task.seed,
+                        task.schedule_type,
+                        task.tau,
+                        device,
+                        n_sweeps,
+                        n_particles,
+                    )
+                    _append_jsonl(result, output_path)
+                    results.append(result)
                     run_idx += 1
-                    continue
+                    _print_progress(
+                        run_idx,
+                        total_runs,
+                        task.instance_label,
+                        task.beta_max,
+                        task.schedule_type,
+                        t_start,
+                    )
 
-                result = _run_single(
-                    inst, beta_max, seed, "exact", tau, device, n_sweeps, n_particles
-                )
-                _append_jsonl(result, output_path)
-                results.append(result)
-                run_idx += 1
-                _print_progress(run_idx, total_runs, inst.label, beta_max, "exact", t_start)
-
-            # Run SCS schedule
-            log(f"  beta_max={beta_max:.1f} - Running SCS schedule...")
-            for seed in range(n_seeds):
-                key = (inst.label, beta_max, seed, "scs")
-                if key in completed:
-                    run_idx += 1
-                    continue
-
-                result = _run_single(
-                    inst, beta_max, seed, "scs", tau, device, n_sweeps, n_particles
-                )
-                _append_jsonl(result, output_path)
-                results.append(result)
-                run_idx += 1
-                _print_progress(run_idx, total_runs, inst.label, beta_max, "scs", t_start)
+    except KeyboardInterrupt:
+        log("\n  Interrupted! Shutting down workers gracefully...")
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
 
     return results
 
@@ -404,7 +578,16 @@ def print_summary(results: list[AnnealingRunResult]) -> None:
             scs_mean_v = sum(r.final_violations for r in scs_runs) / len(scs_runs)
             scs_mean_c = sum(r.total_constraint_checks for r in scs_runs) / len(scs_runs)
 
-            q_ratio = scs_mean_v / exact_mean_v if exact_mean_v > 0 else float("inf")
+            # Handle edge cases for quality ratio:
+            # - Both 0: ratio = 1.0 (equally perfect - ideal outcome)
+            # - Exact 0, SCS > 0: ratio = inf (SCS worse than perfect exact)
+            # - Exact > 0: ratio = scs/exact (normal comparison)
+            if exact_mean_v > 0:
+                q_ratio = scs_mean_v / exact_mean_v
+            elif scs_mean_v == 0:
+                q_ratio = 1.0  # Both achieve zero violations - equally perfect
+            else:
+                q_ratio = float("inf")  # Exact perfect but SCS has violations
             c_ratio = scs_mean_c / exact_mean_c if exact_mean_c > 0 else 0.0
 
             passed = q_ratio <= 1.05

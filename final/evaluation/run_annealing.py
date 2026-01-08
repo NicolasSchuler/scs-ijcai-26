@@ -340,6 +340,17 @@ Examples (eps_loc mode):
             "all: combine all three schemes (30 unique betas)."
         ),
     )
+    parser.add_argument(
+        "--high-beta",
+        action="store_true",
+        dest="high_beta",
+        help=(
+            "Run high-beta stress test with extreme beta values [50, 100, 200, 500, 1000]. "
+            "Tests whether SCS schedule maintains quality at extreme temperatures "
+            "where exact_frac saturates at cap. Useful for validating asymptotic behavior. "
+            "Mutually exclusive with --regime-i (opposite regimes)."
+        ),
+    )
 
     # ==========================================================================
     # Parallelization arguments (eps_loc and subset_marginal modes)
@@ -459,7 +470,11 @@ def print_config_with_instances(
     print(f"Device: {args.device}")
     print(f"Sweeps: {args.n_sweeps}")
     print(f"Particles: {args.n_particles}")
-    print(f"Output: {Path(args.output_dir) / args.output_file}")
+    # Compute actual output path (accounting for high-beta mode)
+    output_file = args.output_file
+    if args.output_file == "anneal_raw.jsonl" and getattr(args, "high_beta", False):
+        output_file = "anneal_high_beta_raw.jsonl"
+    print(f"Output: {Path(args.output_dir) / output_file}")
     print()
 
     # Calculate total runs
@@ -526,6 +541,21 @@ def _run_annealing_mode(args: argparse.Namespace) -> int:
     # Store configs for print_config
     args._configs = configs
 
+    # Validate mutual exclusion of --high-beta and --regime-i
+    if args.high_beta and args.regime_i:
+        print("Error: --high-beta and --regime-i are mutually exclusive.")
+        print("  --high-beta tests non-contractive regime (ᾱ >> 1)")
+        print("  --regime-i tests contractive regime (ᾱ < 1)")
+        return 1
+
+    # High-beta stress test mode (overrides default beta_max values)
+    if args.high_beta:
+        from .annealing_config import HIGH_BETA_BETA_MAX_VALUES, HIGH_BETA_N_SEEDS
+        args.beta_max = HIGH_BETA_BETA_MAX_VALUES
+        if args.seeds == DEFAULT_N_SEEDS:  # Only override if using default
+            args.seeds = HIGH_BETA_N_SEEDS
+        print(f"High-beta stress test mode: beta_max={args.beta_max}")
+
     # Validate CLI arguments
     if args.seeds < 1:
         print(f"Error: --seeds must be at least 1, got {args.seeds}")
@@ -558,7 +588,11 @@ def _run_annealing_mode(args: argparse.Namespace) -> int:
         return 0
 
     # Run experiments
-    output_path = Path(args.output_dir) / args.output_file
+    output_dir = Path(args.output_dir)
+    if args.output_file == "anneal_raw.jsonl" and args.high_beta:
+        output_path = output_dir / "anneal_high_beta_raw.jsonl"
+    else:
+        output_path = output_dir / args.output_file
 
     try:
         results = run_annealing_with_configs(
@@ -570,6 +604,7 @@ def _run_annealing_mode(args: argparse.Namespace) -> int:
             warmup=not args.no_warmup,
             n_sweeps=args.n_sweeps,
             n_particles=args.n_particles,
+            n_workers=args.n_workers,
         )
     except KeyboardInterrupt:
         print("\nExperiment interrupted by user.")
@@ -616,6 +651,13 @@ def _run_eps_loc_mode(args: argparse.Namespace) -> int:
         print(f"Available: {list(EPSLOC_INSTANCES.keys())}")
         return 1
 
+    # Validate mutual exclusion of --high-beta and --regime-i
+    if args.high_beta and args.regime_i:
+        print("Error: --high-beta and --regime-i are mutually exclusive.")
+        print("  --high-beta tests non-contractive regime (ᾱ >> 1)")
+        print("  --regime-i tests contractive regime (ᾱ < 1)")
+        return 1
+
     # Compute per-instance betas for regime I if requested
     instance_betas: dict[str, list[float]] | None = None
     if args.regime_i:
@@ -644,6 +686,20 @@ def _run_eps_loc_mode(args: argparse.Namespace) -> int:
                 print(f"Warning: Could not compute regime I betas for {inst_key}: {e}")
                 # Fall back to global betas for this instance
         print(f"Computed regime I betas for {len(instance_betas)} instances")
+
+    # High-beta stress test mode (overrides default betas)
+    if args.high_beta:
+        from .eps_loc_config import (
+            HIGH_BETA_K_FRACTIONS,
+            HIGH_BETA_N_SEEDS,
+            HIGH_BETA_VALUES,
+        )
+        args.betas = HIGH_BETA_VALUES
+        if args.k_fractions is None:
+            args.k_fractions = HIGH_BETA_K_FRACTIONS
+        if args.eps_loc_seeds is None:
+            args.eps_loc_seeds = HIGH_BETA_N_SEEDS
+        print(f"High-beta stress test mode: betas={args.betas}")
 
     # Set default betas (H1 + H2) - only used when instance_betas is None
     if args.betas is None:
@@ -697,8 +753,11 @@ def _run_eps_loc_mode(args: argparse.Namespace) -> int:
     # Set output file
     output_dir = Path(args.output_dir)
     if args.output_file == "anneal_raw.jsonl":
-        # Use eps_loc default if user didn't specify
-        output_file = "eps_loc_raw.jsonl"
+        # Use appropriate default if user didn't specify
+        if args.high_beta:
+            output_file = "eps_loc_high_beta_raw.jsonl"
+        else:
+            output_file = "eps_loc_raw.jsonl"
     else:
         output_file = args.output_file
     output_path = output_dir / output_file

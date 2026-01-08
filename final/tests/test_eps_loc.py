@@ -1528,3 +1528,118 @@ class TestBackwardsCompatibility:
         # Should start at >= 0.5 and end close to 1
         assert REGIME_I_ALPHA_TARGETS_DENSE_CRITICAL[0] >= 0.5, "Dense targets should start at >= 0.5"
         assert REGIME_I_ALPHA_TARGETS_DENSE_CRITICAL[-1] >= 0.99, "Dense targets should end at >= 0.99"
+
+
+# =============================================================================
+# High-Beta Stress Test Configuration Tests
+# =============================================================================
+
+
+class TestHighBetaConfig:
+    """Tests for high-beta stress test configuration constants."""
+
+    def test_high_beta_values_extreme(self):
+        """HIGH_BETA_VALUES should contain extreme values (≥50)."""
+        from final.evaluation.eps_loc_config import HIGH_BETA_VALUES
+
+        assert all(b >= 50 for b in HIGH_BETA_VALUES), (
+            f"HIGH_BETA_VALUES should all be ≥50, got {HIGH_BETA_VALUES}"
+        )
+
+    def test_high_beta_values_sorted(self):
+        """HIGH_BETA_VALUES should be in ascending order."""
+        from final.evaluation.eps_loc_config import HIGH_BETA_VALUES
+
+        assert HIGH_BETA_VALUES == sorted(HIGH_BETA_VALUES), (
+            f"HIGH_BETA_VALUES should be sorted, got {HIGH_BETA_VALUES}"
+        )
+
+    def test_high_beta_values_includes_thousand(self):
+        """HIGH_BETA_VALUES should include 1000 as extreme case."""
+        from final.evaluation.eps_loc_config import HIGH_BETA_VALUES
+
+        assert 1000.0 in HIGH_BETA_VALUES, (
+            f"HIGH_BETA_VALUES should include 1000, got {HIGH_BETA_VALUES}"
+        )
+
+    def test_high_beta_k_fractions_coverage(self):
+        """HIGH_BETA_K_FRACTIONS should cover full range."""
+        from final.evaluation.eps_loc_config import HIGH_BETA_K_FRACTIONS
+
+        # Should start low (≤0.02) for stochastic regime
+        assert HIGH_BETA_K_FRACTIONS[0] <= 0.02, (
+            f"HIGH_BETA_K_FRACTIONS should start ≤0.02, got {HIGH_BETA_K_FRACTIONS[0]}"
+        )
+        # Should include 1.0 for exact reference
+        assert 1.0 in HIGH_BETA_K_FRACTIONS, (
+            "HIGH_BETA_K_FRACTIONS should include 1.0 for exact reference"
+        )
+
+    def test_high_beta_k_fractions_valid_range(self):
+        """HIGH_BETA_K_FRACTIONS should all be in (0, 1]."""
+        from final.evaluation.eps_loc_config import HIGH_BETA_K_FRACTIONS
+
+        for k in HIGH_BETA_K_FRACTIONS:
+            assert 0 < k <= 1, f"k_fraction {k} out of range (0, 1]"
+
+    def test_high_beta_n_seeds_reasonable(self):
+        """HIGH_BETA_N_SEEDS should be reasonable (≥5, ≤20)."""
+        from final.evaluation.eps_loc_config import HIGH_BETA_N_SEEDS
+
+        assert 5 <= HIGH_BETA_N_SEEDS <= 20, (
+            f"HIGH_BETA_N_SEEDS should be in [5, 20], got {HIGH_BETA_N_SEEDS}"
+        )
+
+
+class TestHighBetaCLI:
+    """Tests for high-beta CLI flag."""
+
+    def test_high_beta_flag_exists(self):
+        """--high-beta should be a valid CLI argument."""
+        from final.evaluation.run_annealing import create_parser
+
+        parser = create_parser()
+        args = parser.parse_args(["--mode", "eps_loc", "--high-beta"])
+        assert args.high_beta is True
+
+    def test_high_beta_flag_default_false(self):
+        """--high-beta should default to False."""
+        from final.evaluation.run_annealing import create_parser
+
+        parser = create_parser()
+        args = parser.parse_args(["--mode", "eps_loc"])
+        assert args.high_beta is False
+
+    def test_high_beta_with_other_flags(self):
+        """--high-beta should work with other eps_loc flags."""
+        from final.evaluation.run_annealing import create_parser
+
+        parser = create_parser()
+        args = parser.parse_args([
+            "--mode", "eps_loc",
+            "--high-beta",
+            "--instances", "nq-20",
+            "--n-workers", "4",
+        ])
+        assert args.high_beta is True
+        assert args.instances == ["nq-20"]
+        assert args.n_workers == 4
+
+    def test_high_beta_and_regime_i_mutually_exclusive(self):
+        """--high-beta and --regime-i should be mutually exclusive."""
+        from final.evaluation.run_annealing import _run_eps_loc_mode, create_parser
+
+        parser = create_parser()
+        args = parser.parse_args([
+            "--mode", "eps_loc",
+            "--high-beta",
+            "--regime-i",
+        ])
+
+        # Both flags should parse successfully
+        assert args.high_beta is True
+        assert args.regime_i is True
+
+        # But running the mode should return error code 1
+        result = _run_eps_loc_mode(args)
+        assert result == 1, "Should return error code 1 for mutually exclusive flags"

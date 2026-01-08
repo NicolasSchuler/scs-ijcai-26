@@ -221,6 +221,30 @@ DEFAULT_N_SPACING_SWEEPS: int = 10  # Spacing between contexts
 
 
 # =============================================================================
+# HIGH-BETA STRESS TEST (Asymptotic Behavior)
+# =============================================================================
+# Extreme beta values for testing schedule behavior when exact_frac saturates.
+# At these betas, α_bar >> 1 (deeply non-contractive), testing if the schedule
+# adapts by using large exact_frac (small t_switch).
+#
+# The bang-bang schedule computes: exact_frac = min(cap, B × (β / β_safe)²)
+# At β=500 with typical τ=0.25: β_safe=1.25, ratio=400, raw_frac=7200 → cap
+# So the schedule saturates at cap (~0.8-0.9) for all high-beta values.
+
+HIGH_BETA_VALUES: list[float] = [50.0, 100.0, 200.0, 500.0, 1000.0]
+
+# Full k_fraction sweep to identify quality degradation threshold
+# Need the complete range to find k_min where eps_loc becomes acceptable
+HIGH_BETA_K_FRACTIONS: list[float] = [
+    0.01, 0.02, 0.05, 0.10, 0.15, 0.20, 0.30, 0.40,
+    0.50, 0.60, 0.70, 0.80, 0.90, 0.95, 1.0,
+]
+
+# Fewer seeds since quality degradation patterns should be clear, not noisy
+HIGH_BETA_N_SEEDS: int = 10
+
+
+# =============================================================================
 # Critical Beta Computation Functions
 # =============================================================================
 

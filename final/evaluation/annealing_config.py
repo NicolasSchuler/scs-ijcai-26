@@ -136,3 +136,18 @@ ANNEALING_INSTANCES: dict[str, InstanceConfig] = {
 
 DEFAULT_BETA_MAX_VALUES = [1.0, 2.0, 5.0, 10.0]
 DEFAULT_N_SEEDS = 20
+
+# =============================================================================
+# HIGH-BETA STRESS TEST (Asymptotic Behavior)
+# =============================================================================
+# Extreme beta_max values for testing schedule behavior when exact_frac
+# saturates at cap. At these betas, ᾱ >> 1 (deeply non-contractive).
+#
+# The bang-bang schedule computes: exact_frac = min(cap, B × (β / β_safe)²)
+# At high β, the schedule saturates at cap (~0.8-0.9), so this tests whether
+# the saturated schedule still produces quality comparable to exact annealing.
+
+HIGH_BETA_BETA_MAX_VALUES: list[float] = [50.0, 100.0, 200.0, 500.0, 1000.0]
+
+# Same seed count as default for consistent statistical power
+HIGH_BETA_N_SEEDS: int = 20
