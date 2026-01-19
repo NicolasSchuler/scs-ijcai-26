@@ -6,6 +6,7 @@ This repository provides a complete, self-contained infrastructure for running t
 
 ## Table of Contents
 
+- [Reproducing Paper Results](#reproducing-paper-results)
 - [Quick Start](#quick-start)
 - [Package Structure](#package-structure)
 - [Core Concepts](#core-concepts)
@@ -23,6 +24,59 @@ This repository provides a complete, self-contained infrastructure for running t
 - [Diagnostics](#diagnostics)
 - [Testing](#testing)
 - [Reproducibility](#reproducibility)
+
+---
+
+## Reproducing Paper Results
+
+The `run.sh` script runs the complete experiment suite to reproduce all paper results:
+
+```bash
+# Full reproduction (uses 10 workers by default)
+./run.sh
+
+# Custom parallelization
+WORKERS=20 ./run.sh
+
+# Or with explicit venv activation
+source .venv/bin/activate
+WORKERS=10 ./run.sh
+```
+
+### Experiment Suite Overview
+
+| Experiment | Command | Output File | Description |
+|------------|---------|-------------|-------------|
+| Main Annealing | `run_annealing --seeds 50` | `anneal_raw.jsonl` | Core Exact vs SCS comparison |
+| High-Beta Annealing | `run_annealing --high-beta` | `anneal_high_beta_raw.jsonl` | Extended β range |
+| ε_loc Validation | `run_annealing --mode eps_loc` | `eps_loc_raw.jsonl` | H1/H2 hypothesis tests |
+| High-Beta ε_loc | `run_annealing --mode eps_loc --high-beta` | `eps_loc_high_beta_raw.jsonl` | Extended β ε_loc |
+| Regime I ε_loc | `run_annealing --mode eps_loc --regime-i` | `eps_loc_raw.jsonl` | Contractive regime |
+| Subset-Marginal | `run_annealing --mode subset_marginal` | `subset_marginal_raw.jsonl` | Marginal fidelity |
+| Regime I Subset | `run_annealing --mode subset_marginal --regime-i` | `subset_marginal_raw.jsonl` | Contractive marginals |
+| Ablations | `run_ablations` | `ablations_raw.jsonl` | Sampling strategy comparison |
+| MC Sensitivity | `run_annealing --mode mc_sensitivity` | (default) | R-value impact |
+| Param Sensitivity | `run_sensitivity` | `sensitivity_raw.jsonl` | B/f_min robustness |
+| Baselines | `run_baselines` | `baselines_raw.jsonl` | 8 schedule comparisons |
+| Post-Pilot Suite | `run_post_pilot_experiments.sh` | `post_pilot_*.jsonl` | E1-E5 experiments |
+
+### Output Location
+
+All results are saved to `results/final_annealing/` as JSONL files.
+
+### Running Individual Experiments
+
+For custom experiments or debugging, you can run individual scripts:
+
+```bash
+# Using PYTHONPATH (as run.sh does)
+PYTHONPATH=. python -m final.evaluation.run_annealing --seeds 10 --instances gc-100
+
+# Using uv (recommended for development)
+uv run python -m final.evaluation.run_annealing --seeds 10 --instances gc-100
+```
+
+Both approaches are equivalent. The `run.sh` script uses `PYTHONPATH=.` for compatibility with virtual environments activated manually.
 
 ---
 
@@ -101,7 +155,7 @@ final/
 │   ├── run_baselines.py     # Baseline schedule comparison experiments
 │   └── run_sensitivity.py   # Schedule parameter sensitivity analysis
 │
-└── tests/                   # Comprehensive test suite (629 tests)
+└── tests/                   # Comprehensive test suite (823 tests)
     ├── conftest.py          # Shared fixtures
     ├── test_constants.py    # Parameter validation
     ├── test_schedule.py     # Schedule logic tests
@@ -142,7 +196,7 @@ from final import (
     BETA_MAX_PRIMARY, BETA_MAX_EXTENDED, N_SEEDS,
 
     # Constants (Instance & Performance)
-    INSTANCE_SEED, USE_TORCH_COMPILE, PENALTY_STRENGTH, QUALITY_THRESHOLD,
+    INSTANCE_SEED, USE_TORCH_COMPILE, PENALTY_STRENGTH,
 )
 ```
 
@@ -297,7 +351,7 @@ uv run python -m final.evaluation.run_annealing --mode eps_loc \
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `--betas` | 1.0 2.0 5.0 10.0 | Inverse temperatures (H1: 1,2,10 + H2: 5) |
-| `--k-fractions` | 0.01...1.0 (20 values) | k/Δ ratios (see `eps_loc_config.K_FRACTIONS`) |
+| `--k-fractions` | 0.01...1.0 (25 values) | k/Δ ratios (see `eps_loc_config.K_FRACTIONS`) |
 | `--n-minibatches` | 100 | MC samples for integrated conditional |
 | `--n-contexts` | 50 | Reference states from Gibbs chain |
 | `--n-vars-per-context` | 10 | Variables sampled per context |
@@ -730,7 +784,6 @@ These are Phase 2L validated constants from `final/constants.py`:
 | `N_SWEEPS` | 300 | Gibbs sampling sweeps per run |
 | `N_PARTICLES` | 32 | Parallel Markov chains (batch size) |
 | `INSTANCE_SEED` | 42 | Fixed seed for instance generation |
-| `QUALITY_THRESHOLD` | 1.05 | Pass if quality_ratio ≤ this |
 
 ### Test Domain Defaults
 

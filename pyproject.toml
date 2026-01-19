@@ -23,3 +23,8 @@ dependencies = [
     "vulture>=2.14",
     "pyright>=1.1.408",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.2",
+]

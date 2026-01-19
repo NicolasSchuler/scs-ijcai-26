@@ -19,7 +19,6 @@ PYTHONPATH=. python -m final.evaluation.run_annealing --device cpu --n-workers $
 PYTHONPATH=. python -m final.evaluation.run_annealing --device cpu --n-workers $WORKERS --seeds 50 --mode subset_marginal --regime-i --regime-i-spacing all
 PYTHONPATH=. python -m final.evaluation.run_ablations --device cpu --n-workers $WORKERS --seeds 50
 PYTHONPATH=. python -m final.evaluation.run_annealing --device cpu --n-workers $WORKERS --seeds 50 --mode mc_sensitivity
-PYTHONPATH=. python -m final.evaluation.run_annealing --device cpu --n-workers $WORKERS --seeds 50 --mode mc_sensitivity
 PYTHONPATH=. python -m final.evaluation.run_sensitivity --device cpu --n-workers $WORKERS --seeds 50
 PYTHONPATH=. python -m final.evaluation.run_baselines --device cpu --n-workers $WORKERS --seeds 50
 ./final/evaluation/run_post_pilot_experiments.sh --device cpu --workers $WORKERS
