@@ -4,8 +4,10 @@ Centralized device management for RBMs pipeline.
 Provides consistent device selection, validation, and logging across the codebase.
 """
 
-import torch
 import logging
+import os
+
+import torch
 
 # Use standard Python logging instead of custom logging_setup
 logger = logging.getLogger(__name__)
@@ -387,6 +389,7 @@ class DeviceManager:
         enable_tf32: bool = True,
         enable_cudnn_benchmark: bool = True,
         enable_bf16_reduction: bool = True,
+        enable_deterministic: bool = False,
         force: bool = False,
     ) -> dict[str, bool]:
         """
@@ -404,8 +407,16 @@ class DeviceManager:
                 Provides ~7x speedup on FP32 operations with minimal precision loss.
             enable_cudnn_benchmark: Enable cuDNN autotuner for convolutions.
                 Best with fixed input sizes; may cause slowdown with variable sizes.
+                NOTE: Automatically disabled when enable_deterministic=True.
             enable_bf16_reduction: Allow BF16 reduced precision in matmul reductions.
                 Slight precision trade-off for better performance.
+            enable_deterministic: Enable full CUDA determinism for reproducibility.
+                When True:
+                - Sets torch.backends.cudnn.deterministic = True
+                - Calls torch.use_deterministic_algorithms(True)
+                - Disables cudnn.benchmark (overrides enable_cudnn_benchmark)
+                NOTE: Requires CUBLAS_WORKSPACE_CONFIG=:16:8 environment variable.
+                Expect ~10-15% performance reduction.
             force: Re-apply optimizations even if already configured.
 
         Returns:
@@ -415,10 +426,15 @@ class DeviceManager:
             >>> DeviceManager.configure_cuda_optimizations()
             {'tf32_matmul': True, 'tf32_cudnn': True, 'matmul_precision': 'high', ...}
 
+            >>> # For full reproducibility:
+            >>> DeviceManager.configure_cuda_optimizations(enable_deterministic=True)
+            {'cudnn_deterministic': True, 'use_deterministic_algorithms': True, ...}
+
         Note:
             - TF32 requires Ampere architecture or newer (RTX 30xx, A100, etc.)
             - These settings are global and persist for the process lifetime
             - Safe to call on MPS/CPU - will simply return False for CUDA options
+            - For full determinism, also set CUBLAS_WORKSPACE_CONFIG=:16:8
 
         """
         if cls._cuda_optimizations_applied and not force:
@@ -427,6 +443,38 @@ class DeviceManager:
 
         results: dict[str, bool] = {}
         cuda_available = torch.cuda.is_available()
+
+        # === Deterministic Mode (for reproducibility) ===
+        # Must be configured BEFORE other settings as it overrides some of them
+        if enable_deterministic and cuda_available:
+            # cuDNN deterministic mode
+            if hasattr(torch.backends, "cudnn"):
+                torch.backends.cudnn.deterministic = True
+                results["cudnn_deterministic"] = True
+                logger.debug("Enabled cuDNN deterministic mode")
+
+            # PyTorch deterministic algorithms (strictest mode)
+            try:
+                torch.use_deterministic_algorithms(True)
+                results["use_deterministic_algorithms"] = True
+                logger.debug("Enabled PyTorch deterministic algorithms")
+            except Exception as e:
+                logger.warning("Failed to enable deterministic algorithms: %s", e)
+                results["use_deterministic_algorithms"] = False
+
+            # Override cudnn.benchmark - it's incompatible with determinism
+            enable_cudnn_benchmark = False
+            logger.debug("Disabled cuDNN benchmark (incompatible with deterministic mode)")
+
+            # Check for required environment variable
+            if os.environ.get("CUBLAS_WORKSPACE_CONFIG") not in (":16:8", ":4096:8"):
+                logger.warning(
+                    "CUBLAS_WORKSPACE_CONFIG not set. For full CUDA determinism, set "
+                    "CUBLAS_WORKSPACE_CONFIG=:16:8 before running Python."
+                )
+        else:
+            results["cudnn_deterministic"] = False
+            results["use_deterministic_algorithms"] = False
 
         # === TF32 Precision (Ampere+ GPUs) ===
         # TF32 uses 19-bit precision (10-bit mantissa) instead of FP32's 23-bit
@@ -506,8 +554,10 @@ class DeviceManager:
         if cuda_available:
             enabled_opts = [k for k, v in results.items() if v and v is not None]
             if enabled_opts:
+                mode = "deterministic" if results.get("cudnn_deterministic") else "performance"
                 logger.info(
-                    "CUDA optimizations enabled: %s (matmul_precision='%s')",
+                    "CUDA optimizations enabled (%s mode): %s (matmul_precision='%s')",
+                    mode,
                     ", ".join(k for k in enabled_opts if k != "matmul_precision"),
                     results.get("matmul_precision", "default"),
                 )
@@ -623,28 +673,12 @@ def validate_device(
     return DeviceManager.validate_device(device=device, fallback_to_optimal=fallback_to_optimal, verbose=verbose)
 
 
-def setup_device_for_component(device: str | torch.device | None, component_name: str) -> torch.device:
-    """
-    Setup and validate device for a specific component with logging.
-
-    Args:
-        device: Device specification (None = use optimal device)
-        component_name: Name of the component being configured
-
-    Returns:
-        torch.device: Validated device for the component
-
-    """
-    validated_device = DeviceManager.validate_device(device, fallback_to_optimal=True, verbose=True)
-    DeviceManager.log_device_setup(validated_device, component_name)
-    return validated_device
-
-
 def configure_cuda_optimizations(
     matmul_precision: str = "high",
     enable_tf32: bool = True,
     enable_cudnn_benchmark: bool = True,
     enable_bf16_reduction: bool = True,
+    enable_deterministic: bool = False,
     force: bool = False,
 ) -> dict[str, bool]:
     """
@@ -658,16 +692,23 @@ def configure_cuda_optimizations(
         enable_tf32: Enable TF32 for matmul/cuDNN (~7x speedup on Ampere+)
         enable_cudnn_benchmark: Enable cuDNN autotuning
         enable_bf16_reduction: Allow BF16 reduced precision in reductions
+        enable_deterministic: Enable full CUDA determinism for reproducibility.
+            When True, enables cudnn.deterministic, use_deterministic_algorithms(),
+            and disables cudnn.benchmark. Requires CUBLAS_WORKSPACE_CONFIG=:16:8.
         force: Re-apply even if already configured
 
     Returns:
         dict: Status of each optimization applied.
 
     Example:
-        >>> from src.device_manager import get_default_device, configure_cuda_optimizations
+        >>> from shared.device_manager import get_default_device, configure_cuda_optimizations
         >>> device = get_default_device()
-        >>> configure_cuda_optimizations()  # Auto-detects CUDA and configures
+        >>> configure_cuda_optimizations()  # Performance mode (default)
         {'tf32_matmul': True, 'tf32_cudnn': True, ...}
+
+        >>> # For reproducible experiments:
+        >>> configure_cuda_optimizations(enable_deterministic=True)
+        {'cudnn_deterministic': True, 'use_deterministic_algorithms': True, ...}
 
     """
     return DeviceManager.configure_cuda_optimizations(
@@ -675,6 +716,7 @@ def configure_cuda_optimizations(
         enable_tf32=enable_tf32,
         enable_cudnn_benchmark=enable_cudnn_benchmark,
         enable_bf16_reduction=enable_bf16_reduction,
+        enable_deterministic=enable_deterministic,
         force=force,
     )
 

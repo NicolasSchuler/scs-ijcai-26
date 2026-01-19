@@ -1,5 +1,5 @@
 """
-Adaptive k(t) Schedule for SCS (Phase 2L Validated).
+Adaptive k(t) Schedule for SCS.
 
 Bang-bang schedule: k=1 (exploration) -> k=delta (refinement)
 

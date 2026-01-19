@@ -1,0 +1,7 @@
+Domain,Parameter,Kruskal-Wallis H,p-value,CV,Best Value,Best Mean Viols
+SAT,B,0.18,0.9117,0.001,0.060,10.43
+SAT,f_min,0.03,0.9856,0.002,0.250,10.39
+GC,B,1.39,0.4995,0.002,0.060,46.55
+GC,f_min,0.01,0.9944,0.001,0.150,46.51
+SUDOKU,B,0.00,0.9984,0.001,0.045,17.67
+SUDOKU,f_min,0.00,0.9999,0.000,0.150,17.67

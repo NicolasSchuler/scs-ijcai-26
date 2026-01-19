@@ -10,17 +10,24 @@ Addresses reviewer question: "Is R=100 enough? How large is the MC error in P̃_
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import io
+import itertools
 import json
 import multiprocessing as mp
 import time
+import traceback
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .parallel_io import (
+    append_to_task_file,
+    make_run_id,
+    merge_task_files,
+)
 
 import numpy as np
 import torch
@@ -32,6 +39,7 @@ from shared.theory_metrics import (
 )
 
 from .eps_loc_runner import collect_reference_contexts
+from .annealing_config import ANNEALING_INSTANCES, InstanceConfig
 from .mc_sensitivity_config import (
     DEFAULT_MC_SENS_EPS_LOC_SEEDS,
     DEFAULT_MC_SENS_K_FRACTIONS,
@@ -40,8 +48,6 @@ from .mc_sensitivity_config import (
     DEFAULT_MC_SENS_N_SPACING_SWEEPS,
     DEFAULT_MC_SENS_N_VARS_PER_CONTEXT,
     DEFAULT_R_VALUES,
-    MC_SENS_INSTANCES,
-    MCSensitivityInstanceConfig,
     MCSensitivityRunResult,
 )
 
@@ -67,23 +73,38 @@ class CachedContextBundle:
     seed: int  # Seed used to generate these contexts
 
 
-def _compute_context_cache_seed(instance_label: str, beta: float) -> int:
+def _compute_context_cache_seed(
+    instance_label: str,
+    beta: float,
+    instance_seed: int | None = None,
+) -> int:
     """Compute deterministic seed for context caching.
 
     Uses hashlib for cross-session reproducibility (Python's hash() is randomized).
     This ensures the same (instance, beta) always produces the same contexts.
     """
-    key = f"mc_sens_context|{instance_label}|{beta:.10f}"
+    if instance_seed is None:
+        key = f"mc_sens_context|{instance_label}|{beta:.10f}"
+    else:
+        key = f"mc_sens_context|{instance_label}|{beta:.10f}|instance_seed={instance_seed}"
     return int(hashlib.sha256(key.encode()).hexdigest()[:8], 16)
 
 
-def _compute_context_cache_hash(instance_label: str, beta: float, seed: int) -> str:
+def _compute_context_cache_hash(
+    instance_label: str,
+    beta: float,
+    seed: int,
+    instance_seed: int | None = None,
+) -> str:
     """Compute unique hash identifying a context cache.
 
     This hash is stored in results to verify that the same contexts were used
     for all R values in a comparison.
     """
-    key = f"cache|{instance_label}|{beta:.10f}|{seed}"
+    if instance_seed is None:
+        key = f"cache|{instance_label}|{beta:.10f}|{seed}"
+    else:
+        key = f"cache|{instance_label}|{beta:.10f}|{seed}|instance_seed={instance_seed}"
     return hashlib.sha256(key.encode()).hexdigest()[:8]
 
 
@@ -100,6 +121,7 @@ def cache_contexts_for_config(
     one_hot: bool,
     device: str,
     seed: int,
+    instance_seed: int | None = None,
 ) -> CachedContextBundle:
     """Generate and cache contexts for a single (instance, beta) pair.
 
@@ -131,10 +153,15 @@ def cache_contexts_for_config(
     # Serialize contexts for passing to workers
     contexts_cpu = [c.cpu() for c in contexts]
     buffer = io.BytesIO()
-    torch.save(contexts_cpu, buffer)
+    torch.save(contexts_cpu, buffer, _use_new_zipfile_serialization=True)
     contexts_bytes = buffer.getvalue()
 
-    cache_hash = _compute_context_cache_hash(instance_label, beta, seed)
+    cache_hash = _compute_context_cache_hash(
+        instance_label,
+        beta,
+        seed,
+        instance_seed=instance_seed,
+    )
 
     return CachedContextBundle(
         instance_label=instance_label,
@@ -185,16 +212,19 @@ class _MCSensitivityTask:
     # MC parameters
     n_contexts: int
     n_vars_per_context: int
+    task_id: int  # Per-task ID for temp file naming
+
+    # Optional (default must come last)
+    instance_seed: int | None = None  # Instance generation seed (E5 multi-instance)
 
 
 def _compute_mc_sens_run_seed(eps_loc_seed: int, beta: float, r: int) -> int:
-    """Compute deterministic seed for variable selection and minibatch sampling.
+    """Collision-resistant deterministic seed for variable selection/minibatches.
 
-    Formula: eps_loc_seed * 1000000 + int(beta * 100) * 1000 + r
-
-    This ensures reproducible results regardless of execution order.
+    Regime-I mode can generate densely spaced betas, so we avoid int(beta*100).
     """
-    return eps_loc_seed * 1000000 + int(beta * 100) * 1000 + r
+    key = f"mc_sens|eps_loc_seed={eps_loc_seed}|beta_hex={float(beta).hex()}|r={r}"
+    return int(hashlib.sha256(key.encode()).hexdigest()[:8], 16)
 
 
 def _mc_sensitivity_worker(
@@ -216,6 +246,12 @@ def _mc_sensitivity_worker(
     - Same variable indices selected (via eps_loc_seed in run_seed)
     - Only difference is n_minibatches (R) in compute_integrated_conditional_distortion
     """
+    try:
+        torch.set_num_threads(2)
+        torch.set_num_interop_threads(2)
+    except Exception:
+        pass
+
     # Deserialize contexts
     buffer = io.BytesIO(contexts_bytes)
     contexts = torch.load(buffer, weights_only=True)
@@ -227,6 +263,7 @@ def _mc_sensitivity_worker(
         n=task.n,
         n_particles=1,
         device=device,
+        instance_seed=task.instance_seed,
         **dict(task.inst_params),
     )
 
@@ -267,7 +304,24 @@ def _mc_sensitivity_worker(
         n_contexts=task.n_contexts,
         n_variables_per_context=task.n_vars_per_context,
         context_cache_hash=task.context_cache_hash,
+        instance_seed=task.instance_seed,
     )
+
+
+def _mc_sensitivity_worker_safe(
+    task: _MCSensitivityTask,
+    contexts_bytes: bytes,
+    device: str,
+    output_path: Path,
+    run_id: str,
+) -> tuple[_MCSensitivityTask, MCSensitivityRunResult | None, str | None]:
+    """Safe wrapper for executor.map() so one failure doesn't abort the whole run."""
+    try:
+        result = _mc_sensitivity_worker(task, contexts_bytes, device)
+        append_to_task_file(result, output_path, task.task_id, run_id=run_id)
+        return task, result, None
+    except Exception:
+        return task, None, traceback.format_exc()
 
 
 def _compute_eps_loc_with_r(
@@ -294,37 +348,38 @@ def _compute_eps_loc_with_r(
     eps_values: list[torch.Tensor] = []
     sigma_values: list[torch.Tensor] = []
 
-    for context in contexts:
-        # Sample random variables for this context
-        n_sample = min(n_vars_per_context, len(allowed_vars))
-        sampled_vars = np.random.choice(allowed_vars, size=n_sample, replace=False)
+    with torch.inference_mode():
+        for context in contexts:
+            # Sample random variables for this context
+            n_sample = min(n_vars_per_context, len(allowed_vars))
+            sampled_vars = np.random.choice(allowed_vars, size=n_sample, replace=False)
 
-        for var_idx in sampled_vars:
-            delta_i = int(degrees_list[var_idx])
+            for var_idx in sampled_vars:
+                delta_i = int(degrees_list[var_idx])
 
-            # Skip variables with no incident constraints
-            if delta_i == 0:
-                continue
+                # Skip variables with no incident constraints
+                if delta_i == 0:
+                    continue
 
-            # Compute k from fraction
-            if k_fraction >= 1.0:
-                k = delta_i  # Exact evaluation
-            else:
-                k = max(1, int(k_fraction * delta_i))
+                # Compute k from fraction
+                if k_fraction >= 1.0:
+                    k = delta_i  # Exact evaluation
+                else:
+                    k = max(1, int(k_fraction * delta_i))
 
-            # Compute epsilon_loc with the specific n_minibatches (R)
-            tv, sigma_i_sq = compute_integrated_conditional_distortion_tensors(
-                model=model,
-                state=context,
-                vertex_idx=var_idx,
-                beta=beta,
-                k=k,
-                with_replacement=False,
-                n_minibatches=n_minibatches,  # R value being tested
-                minibatch_sharing="shared",
-            )
-            eps_values.append(tv)
-            sigma_values.append(sigma_i_sq)
+                # Compute epsilon_loc with the specific n_minibatches (R)
+                tv, sigma_i_sq = compute_integrated_conditional_distortion_tensors(
+                    model=model,
+                    state=context,
+                    vertex_idx=var_idx,
+                    beta=beta,
+                    k=k,
+                    with_replacement=False,
+                    n_minibatches=n_minibatches,  # R value being tested
+                    minibatch_sharing="shared",
+                )
+                eps_values.append(tv)
+                sigma_values.append(sigma_i_sq)
 
     # Aggregate statistics
     if not eps_values:
@@ -355,34 +410,26 @@ def _compute_eps_loc_with_r(
 # =============================================================================
 
 
-def _append_result_locked(result: MCSensitivityRunResult, path: Path) -> None:
-    """Append result to JSONL with file locking for multi-process safety.
-
-    Uses fcntl.flock() for advisory locking (POSIX systems only).
-    """
+def _append_jsonl(result: MCSensitivityRunResult, path: Path) -> None:
+    """Append result to JSONL file (sequential execution only)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try:
-            f.write(json.dumps(result.to_dict()) + "\n")
-            f.flush()
-        finally:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        f.write(json.dumps(result.to_dict()) + "\n")
 
 
 def get_completed_mc_sens_configs(
     output_path: Path,
-) -> set[tuple[str, float, float, int, int]]:
+) -> set[tuple[str, int | None, float, float, int, int]]:
     """Load existing results and return set of completed configurations.
 
     Returns:
-        Set of (instance_label, beta, k_fraction, n_minibatches, eps_loc_seed) tuples.
+        Set of (instance_label, instance_seed, beta, k_fraction, n_minibatches, eps_loc_seed) tuples.
     """
     if not output_path.exists():
         return set()
 
     try:
-        completed: set[tuple[str, float, float, int, int]] = set()
+        completed: set[tuple[str, int | None, float, float, int, int]] = set()
         with open(output_path, encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
@@ -390,6 +437,7 @@ def get_completed_mc_sens_configs(
                 d = json.loads(line)
                 completed.add((
                     d["instance_label"],
+                    d.get("instance_seed"),
                     round(d["beta"], 10),
                     round(d["k_fraction"], 6),
                     d["n_minibatches"],
@@ -435,7 +483,7 @@ def _print_progress(
     else:
         eta_str = "ETA: --"
 
-    pct = 100 * current / total
+    pct = 100 * current / total if total > 0 else 0
     print(
         f"  [{current}/{total}] ({pct:.1f}%) {instance} "
         f"beta={beta:.2f} k={k_frac:.3f} R={r} seed={eps_loc_seed} "
@@ -470,7 +518,7 @@ def run_mc_sensitivity_experiments(
     Algorithm:
     1. For each instance:
        a. Create model and compute diagnostics
-       b. For each beta (from instance config or global):
+       b. For each beta:
           i. Generate and cache contexts ONCE using deterministic seed
           ii. Build task list: all (k_fraction, R, eps_loc_seed) combinations
               - All tasks share the SAME cached contexts
@@ -478,8 +526,8 @@ def run_mc_sensitivity_experiments(
           iv. Write results to JSONL
 
     Parameters:
-        instances: List of instance keys from MC_SENS_INSTANCES
-        betas: List of beta values (default: use per-instance betas from config)
+        instances: List of instance keys from ANNEALING_INSTANCES
+        betas: List of beta values (required)
         k_fractions: List of k/Δ fractions to sweep (default: DEFAULT_MC_SENS_K_FRACTIONS)
         r_values: List of R (n_minibatches) values to test (default: DEFAULT_R_VALUES)
         device: PyTorch device ("cpu", "cuda", "mps")
@@ -504,15 +552,29 @@ def run_mc_sensitivity_experiments(
     if output_path is None:
         output_path = Path("results/final_annealing/eps_loc_mc_sensitivity_raw.jsonl")
 
-    # Validate instance keys
-    unknown = set(instances) - set(MC_SENS_INSTANCES.keys())
+    # Validate instance keys (use same instances as annealing)
+    unknown = set(instances) - set(ANNEALING_INSTANCES.keys())
     if unknown:
         raise ValueError(
             f"Unknown instance keys: {unknown}. "
-            f"Available: {list(MC_SENS_INSTANCES.keys())}"
+            f"Available: {list(ANNEALING_INSTANCES.keys())}"
         )
 
-    configs = [MC_SENS_INSTANCES[k] for k in instances]
+    # Require betas to be specified (no per-instance defaults)
+    if betas is None:
+        raise ValueError("betas must be specified for mc_sensitivity mode")
+
+    configs = [
+        InstanceConfig(
+            domain=ANNEALING_INSTANCES[k].domain,
+            n=ANNEALING_INSTANCES[k].n,
+            label=ANNEALING_INSTANCES[k].label,
+            key=k,
+            params=ANNEALING_INSTANCES[k].params,
+            instance_seed=ANNEALING_INSTANCES[k].instance_seed,
+        )
+        for k in instances
+    ]
 
     def log(msg: str) -> None:
         if progress_callback:
@@ -521,17 +583,14 @@ def run_mc_sensitivity_experiments(
             print(msg)
 
     # Load completed configurations for deduplication
-    completed_configs: set[tuple[str, float, float, int, int]] = set()
+    completed_configs: set[tuple[str, int | None, float, float, int, int]] = set()
     if skip_completed:
         completed_configs = get_completed_mc_sens_configs(output_path)
         if completed_configs:
             log(f"Found {len(completed_configs)} already-completed configurations")
 
     # Compute total configurations
-    total_configs = 0
-    for inst in configs:
-        inst_betas = list(inst.betas) if betas is None else betas
-        total_configs += len(inst_betas) * len(k_fractions) * len(r_values) * eps_loc_seeds
+    total_configs = len(configs) * len(betas) * len(k_fractions) * len(r_values) * eps_loc_seeds
 
     log(f"\nTotal configurations: {total_configs}")
     log(f"R values to test: {r_values}")
@@ -545,7 +604,7 @@ def run_mc_sensitivity_experiments(
     # Create executor once (hoist outside loops to avoid overhead)
     executor = None
     if n_workers > 1:
-        mp_context = mp.get_context("fork")
+        mp_context = mp.get_context("spawn")
         executor = ProcessPoolExecutor(max_workers=n_workers, mp_context=mp_context)
 
     try:
@@ -560,25 +619,32 @@ def run_mc_sensitivity_experiments(
                 n=inst.n,
                 n_particles=1,
                 device=device,
+                instance_seed=inst.instance_seed,
                 **inst.params,
             )
 
             delta_max = int(degrees.max().item()) if degrees.numel() > 0 else 0
-            tau = get_tau(inst.domain, inst.n, **inst.params)
+            tau = get_tau(
+                inst.domain,
+                inst.n,
+                instance_seed=inst.instance_seed,
+                **inst.params,
+            )
             B = model.compute_constraint_overlap_matrix()
             degrees_list = degrees.cpu().tolist()
 
             log(f"  delta_max={delta_max}, tau={tau:.4f}")
 
-            # Use per-instance betas if global betas not provided
-            inst_betas = list(inst.betas) if betas is None else betas
-
-            for beta in inst_betas:
+            for beta in betas:
                 alpha_bar = compute_dobrushin_proxy(B, beta)
                 log(f"\n  beta={beta:.4f}, alpha_bar={alpha_bar:.3f}")
 
                 # Step 1: Cache contexts ONCE for this (instance, beta)
-                context_seed = _compute_context_cache_seed(inst.label, beta)
+                context_seed = _compute_context_cache_seed(
+                    inst.label,
+                    beta,
+                    instance_seed=inst.instance_seed,
+                )
                 log(f"  Caching {n_contexts} contexts (seed={context_seed})...")
 
                 context_bundle = cache_contexts_for_config(
@@ -586,6 +652,7 @@ def run_mc_sensitivity_experiments(
                     init_state=init_state,
                     instance_label=inst.label,
                     beta=beta,
+                    instance_seed=inst.instance_seed,
                     n_contexts=n_contexts,
                     n_burnin_sweeps=n_burnin_sweeps,
                     n_spacing_sweeps=n_spacing_sweeps,
@@ -599,11 +666,13 @@ def run_mc_sensitivity_experiments(
 
                 # Step 2: Build task list for all (k_fraction, R, eps_loc_seed) combinations
                 tasks: list[_MCSensitivityTask] = []
+                task_id = 0
                 for k_frac in k_fractions:
                     for r in r_values:
                         for eps_loc_seed in range(eps_loc_seeds):
                             config_key = (
                                 inst.label,
+                                inst.instance_seed,
                                 round(beta, 10),
                                 round(k_frac, 6),
                                 r,
@@ -622,6 +691,7 @@ def run_mc_sensitivity_experiments(
                                     domain=inst.domain,
                                     n=inst.n,
                                     inst_params=tuple(inst.params.items()),
+                                    instance_seed=inst.instance_seed,
                                     beta=beta,
                                     k_fraction=k_frac,
                                     n_minibatches=r,
@@ -635,8 +705,10 @@ def run_mc_sensitivity_experiments(
                                     context_cache_hash=context_bundle.cache_hash,
                                     n_contexts=context_bundle.n_contexts,
                                     n_vars_per_context=n_vars_per_context,
+                                    task_id=task_id,
                                 )
                             )
+                            task_id += 1
 
                 if not tasks:
                     log(f"  All configs already completed ({skipped} skipped)")
@@ -647,38 +719,52 @@ def run_mc_sensitivity_experiments(
                 # Step 3: Execute tasks
                 if executor is not None:
                     # Parallel execution
-                    futures = {
-                        executor.submit(
-                            _mc_sensitivity_worker,
-                            task,
-                            context_bundle.contexts_bytes,
-                            device,
-                        ): task
-                        for task in tasks
-                    }
-                    for future in as_completed(futures):
-                        task = futures[future]
-                        try:
-                            result = future.result()
-                            _append_result_locked(result, output_path)
-                            results.append(result)
-                            completed += 1
-                            _print_progress(
-                                completed,
-                                total_configs,
-                                task.instance_label,
-                                task.beta,
-                                task.k_fraction,
-                                task.n_minibatches,
-                                task.eps_loc_seed,
-                                result.eps_loc_mean,
-                                t_start,
-                            )
-                        except Exception as e:
-                            log(
-                                f"ERROR: {task.instance_label} k={task.k_fraction} "
-                                f"R={task.n_minibatches}: {e}"
-                            )
+                    n_tasks_for_beta = len(tasks)
+                    run_id = make_run_id()
+                    chunksize = 4
+                    try:
+                        for task, result, err in executor.map(
+                            _mc_sensitivity_worker_safe,
+                            tasks,
+                            itertools.repeat(context_bundle.contexts_bytes),
+                            itertools.repeat(device),
+                            itertools.repeat(output_path),
+                            itertools.repeat(run_id),
+                            chunksize=chunksize,
+                        ):
+                            if err is None and result is not None:
+                                results.append(result)
+                                completed += 1
+                                _print_progress(
+                                    completed,
+                                    total_configs,
+                                    task.instance_label,
+                                    task.beta,
+                                    task.k_fraction,
+                                    task.n_minibatches,
+                                    task.eps_loc_seed,
+                                    result.eps_loc_mean,
+                                    t_start,
+                                )
+                            else:
+                                log(
+                                    f"ERROR: {task.instance_label} k={task.k_fraction} "
+                                    f"R={task.n_minibatches}: {err}"
+                                )
+                    except KeyboardInterrupt:
+                        executor.shutdown(wait=False, cancel_futures=True)
+                        executor.shutdown(wait=True)
+                        lines_merged = merge_task_files(
+                            output_path, n_tasks=n_tasks_for_beta, run_id=run_id
+                        )
+                        log(f"  Merged {lines_merged} results from temp files (interrupt)")
+                        raise
+                    else:
+                        # Merge temp files into final output
+                        lines_merged = merge_task_files(
+                            output_path, n_tasks=n_tasks_for_beta, run_id=run_id
+                        )
+                        log(f"  Merged {lines_merged} results from temp files")
                 else:
                     # Sequential execution
                     # Deserialize contexts once for this (instance, beta)
@@ -722,9 +808,10 @@ def run_mc_sensitivity_experiments(
                             n_contexts=task.n_contexts,
                             n_variables_per_context=task.n_vars_per_context,
                             context_cache_hash=task.context_cache_hash,
+                            instance_seed=task.instance_seed,
                         )
 
-                        _append_result_locked(result, output_path)
+                        _append_jsonl(result, output_path)
                         results.append(result)
 
                         completed += 1

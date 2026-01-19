@@ -35,7 +35,7 @@ class TestTauResult:
         """TauResult should be immutable (NamedTuple)."""
         result = TauResult(tau=0.5, delta_max=10, s=5.0)
         with pytest.raises(AttributeError):
-            result.tau = 0.6
+            result.tau = 0.6  # type: ignore[misc]  # Intentional mutation test
 
 
 class TestClearTauCache:

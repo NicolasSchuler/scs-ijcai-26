@@ -71,12 +71,22 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import cast
+
+from final._types import DomainType
 
 from .annealing_config import (
     ANNEALING_INSTANCES,
     DEFAULT_BETA_MAX_VALUES,
     DEFAULT_N_SEEDS,
     InstanceConfig,
+)
+from .cli_common import (
+    add_beta_max_args,
+    add_checkpoint_args,
+    add_device_args,
+    add_execution_args,
+    add_output_args,
 )
 from .annealing_runner import (
     load_results_jsonl,
@@ -110,12 +120,13 @@ def parse_custom_instance(spec: list[str]) -> InstanceConfig:
             f"Custom instance requires at least DOMAIN and N, got: {spec}"
         )
 
-    domain = spec[0].lower()
+    domain_str = spec[0].lower()
     valid_domains = {"nqueens", "sat", "gc", "sudoku"}
-    if domain not in valid_domains:
+    if domain_str not in valid_domains:
         raise ValueError(
-            f"Invalid domain '{domain}'. Valid: {valid_domains}"
+            f"Invalid domain '{domain_str}'. Valid: {valid_domains}"
         )
+    domain = cast(DomainType, domain_str)
 
     try:
         n = int(spec[1])
@@ -203,56 +214,33 @@ Examples (eps_loc mode):
         ),
     )
 
-    # Parameters
+    # Shared arguments from cli_common
+    add_beta_max_args(parser, default_values=DEFAULT_BETA_MAX_VALUES)
+    add_device_args(parser)
+    add_checkpoint_args(parser, default_interval=None)
+
+    # Annealing mode: schedule selection (exact vs SCS)
     parser.add_argument(
-        "--beta-max",
+        "--schedules",
         nargs="+",
-        type=float,
-        default=DEFAULT_BETA_MAX_VALUES,
-        metavar="BETA",
-        help=f"Beta_max values to test. Default: {DEFAULT_BETA_MAX_VALUES}",
+        choices=["exact", "scs"],
+        default=["exact", "scs"],
+        help="Schedules to run in annealing mode. Default: exact scs",
     )
+
+    # Seeds argument with mode-aware defaults (None triggers mode-specific default)
+    # annealing: 25, eps_loc: 25, subset_marginal: 5, mc_sensitivity: 3
     parser.add_argument(
         "--seeds",
         type=int,
-        default=DEFAULT_N_SEEDS,
-        help=f"Number of random seeds per configuration. Default: {DEFAULT_N_SEEDS}",
+        default=None,
+        help=(
+            "Number of random seeds per configuration. "
+            "Default: 25 (annealing/eps_loc), 5 (subset_marginal), 3 (mc_sensitivity)"
+        ),
     )
-
-    # Execution
-    parser.add_argument(
-        "--device",
-        type=str,
-        default="cpu",
-        choices=["cpu", "cuda", "mps"],
-        help="Computation device. Default: cpu",
-    )
-    parser.add_argument(
-        "--n-sweeps",
-        type=int,
-        default=300,
-        help="Number of Gibbs sweeps per run. Default: 300",
-    )
-    parser.add_argument(
-        "--n-particles",
-        type=int,
-        default=32,
-        help="Number of parallel chains. Default: 32",
-    )
-
-    # Output
-    parser.add_argument(
-        "--output-dir",
-        type=str,
-        default="results/final_annealing",
-        help="Output directory for results. Default: results/final_annealing",
-    )
-    parser.add_argument(
-        "--output-file",
-        type=str,
-        default="anneal_raw.jsonl",
-        help="Output JSONL filename. Default: anneal_raw.jsonl",
-    )
+    add_execution_args(parser, default_sweeps=300, default_particles=32)
+    add_output_args(parser, default_file="anneal_raw.jsonl")
 
     # Control
     parser.add_argument(
@@ -289,7 +277,7 @@ Examples (eps_loc mode):
         type=float,
         default=None,  # Will use K_FRACTIONS if not specified
         metavar="FRAC",
-        help="k/Δ fractions to sweep. Default: 20 values from 0.01 to 1.0 (see K_FRACTIONS)",
+        help="k/Δ fractions to sweep. Default: 25 values from 0.01 to 1.0 (see K_FRACTIONS)",
     )
     parser.add_argument(
         "--n-minibatches",
@@ -297,6 +285,7 @@ Examples (eps_loc mode):
         default=100,
         help="Number of MC samples for P̃_i (R). Default: 100",
     )
+    # Shared eps_loc/mc_sensitivity arguments
     parser.add_argument(
         "--n-contexts",
         type=int,
@@ -308,13 +297,6 @@ Examples (eps_loc mode):
         type=int,
         default=10,
         help="Variables to sample per context. Default: 10",
-    )
-    parser.add_argument(
-        "--eps-loc-seeds",
-        type=int,
-        default=None,  # Will use DEFAULT_N_SEEDS from eps_loc_config
-        dest="eps_loc_seeds",
-        help="Number of random seeds for eps_loc experiments. Default: 20",
     )
     parser.add_argument(
         "--regime-i",
@@ -349,22 +331,6 @@ Examples (eps_loc mode):
             "Tests whether SCS schedule maintains quality at extreme temperatures "
             "where exact_frac saturates at cap. Useful for validating asymptotic behavior. "
             "Mutually exclusive with --regime-i (opposite regimes)."
-        ),
-    )
-
-    # ==========================================================================
-    # Parallelization arguments (eps_loc and subset_marginal modes)
-    # ==========================================================================
-    parser.add_argument(
-        "--n-workers",
-        type=int,
-        default=1,
-        metavar="N",
-        dest="n_workers",
-        help=(
-            "Number of parallel worker processes for eps_loc and subset_marginal modes. "
-            "Default: 1 (sequential execution). "
-            "Set to number of CPU cores for maximum parallelism on CPU-bound workloads."
         ),
     )
 
@@ -406,13 +372,7 @@ Examples (eps_loc mode):
         dest="sm_max_subsets",
         help="Max subsets per instance for subset_marginal mode. Default: 10",
     )
-    parser.add_argument(
-        "--sm-seeds",
-        type=int,
-        default=5,
-        dest="sm_seeds",
-        help="Seeds per configuration for subset_marginal mode. Default: 5",
-    )
+    # Note: --seeds is used for subset_marginal (default: 5 when mode=subset_marginal)
 
     # ==========================================================================
     # MC Sensitivity mode specific arguments
@@ -426,35 +386,10 @@ Examples (eps_loc mode):
         dest="r_values",
         help="R (n_minibatches) values to test for MC sensitivity. Default: [25, 50, 100, 200]",
     )
-    parser.add_argument(
-        "--mc-sens-contexts",
-        type=int,
-        default=20,
-        dest="mc_sens_n_contexts",
-        help="Number of cached contexts for MC sensitivity mode. Default: 20",
-    )
-    parser.add_argument(
-        "--mc-sens-vars-per-context",
-        type=int,
-        default=5,
-        dest="mc_sens_n_vars_per_context",
-        help="Variables per context for MC sensitivity mode. Default: 5",
-    )
-    parser.add_argument(
-        "--mc-sens-seeds",
-        type=int,
-        default=3,
-        dest="mc_sens_eps_loc_seeds",
-        help="Eps_loc seeds (variable selection) for MC sensitivity mode. Default: 3",
-    )
+    # Note: --n-contexts, --n-vars-per-context, --seeds are used for mc_sensitivity
+    # with mode-specific defaults: n_contexts=20, n_vars_per_context=5, seeds=3
 
     return parser
-
-
-def print_config(args: argparse.Namespace) -> None:
-    """Print experiment configuration (legacy, uses registry keys)."""
-    configs = [ANNEALING_INSTANCES[k] for k in args.instances]
-    print_config_with_instances(args, configs)
 
 
 def print_config_with_instances(
@@ -465,11 +400,15 @@ def print_config_with_instances(
     print("ANNEALING EXPERIMENT CONFIGURATION")
     print("=" * 60)
     print(f"Instances: {', '.join(c.label for c in configs)}")
+    print(f"Schedules: {', '.join(args.schedules)}")
     print(f"Beta_max values: {args.beta_max}")
     print(f"Seeds per config: {args.seeds}")
     print(f"Device: {args.device}")
     print(f"Sweeps: {args.n_sweeps}")
     print(f"Particles: {args.n_particles}")
+    checkpoint_auto = getattr(args, "checkpoint_interval_auto", False)
+    checkpoint_suffix = " (auto)" if checkpoint_auto else ""
+    print(f"Checkpoint interval: {args.checkpoint_interval_sweeps}{checkpoint_suffix}")
     # Compute actual output path (accounting for high-beta mode)
     output_file = args.output_file
     if args.output_file == "anneal_raw.jsonl" and getattr(args, "high_beta", False):
@@ -480,7 +419,7 @@ def print_config_with_instances(
     # Calculate total runs
     n_instances = len(configs)
     n_betas = len(args.beta_max)
-    n_schedules = 2  # exact + SCS
+    n_schedules = len(args.schedules)
     total = n_instances * n_betas * args.seeds * n_schedules
     print(f"Total runs: {total}")
     print(f"  = {n_instances} instances × {n_betas} beta_max × {args.seeds} seeds × {n_schedules} schedules")
@@ -490,7 +429,10 @@ def print_config_with_instances(
     print("Instance details:")
     for inst in configs:
         params_str = dict(inst.params) if inst.params else {}
-        print(f"  {inst.label}: domain={inst.domain}, n={inst.n}, params={params_str}")
+        seed_str = f", instance_seed={inst.instance_seed}" if inst.instance_seed is not None else ""
+        print(
+            f"  {inst.label}: domain={inst.domain}, n={inst.n}, params={params_str}{seed_str}"
+        )
     print("=" * 60)
 
 
@@ -538,9 +480,6 @@ def _run_annealing_mode(args: argparse.Namespace) -> int:
     if not configs:
         configs = list(ANNEALING_INSTANCES.values())
 
-    # Store configs for print_config
-    args._configs = configs
-
     # Validate mutual exclusion of --high-beta and --regime-i
     if args.high_beta and args.regime_i:
         print("Error: --high-beta and --regime-i are mutually exclusive.")
@@ -552,9 +491,13 @@ def _run_annealing_mode(args: argparse.Namespace) -> int:
     if args.high_beta:
         from .annealing_config import HIGH_BETA_BETA_MAX_VALUES, HIGH_BETA_N_SEEDS
         args.beta_max = HIGH_BETA_BETA_MAX_VALUES
-        if args.seeds == DEFAULT_N_SEEDS:  # Only override if using default
+        if args.seeds is None:  # Only override if using default
             args.seeds = HIGH_BETA_N_SEEDS
         print(f"High-beta stress test mode: beta_max={args.beta_max}")
+
+    # Apply mode-specific defaults (after high-beta check)
+    if args.seeds is None:
+        args.seeds = DEFAULT_N_SEEDS  # 25
 
     # Validate CLI arguments
     if args.seeds < 1:
@@ -568,6 +511,17 @@ def _run_annealing_mode(args: argparse.Namespace) -> int:
         return 1
     if args.n_particles < 1:
         print(f"Error: --n-particles must be at least 1, got {args.n_particles}")
+        return 1
+
+    # Checkpoint interval handling
+    # If not specified, default to ~20 checkpoints per run for usable TTT resolution.
+    args.checkpoint_interval_auto = args.checkpoint_interval_sweeps is None
+    if args.checkpoint_interval_sweeps is None:
+        args.checkpoint_interval_sweeps = max(1, args.n_sweeps // 20)
+    if args.checkpoint_interval_sweeps < 1:
+        print(
+            f"Error: --checkpoint-interval must be at least 1, got {args.checkpoint_interval_sweeps}"
+        )
         return 1
 
     # Handle summarize-only mode
@@ -605,6 +559,8 @@ def _run_annealing_mode(args: argparse.Namespace) -> int:
             n_sweeps=args.n_sweeps,
             n_particles=args.n_particles,
             n_workers=args.n_workers,
+            checkpoint_interval_sweeps=args.checkpoint_interval_sweeps,
+            schedule_types=args.schedules,
         )
     except KeyboardInterrupt:
         print("\nExperiment interrupted by user.")
@@ -640,11 +596,12 @@ def _run_eps_loc_mode(args: argparse.Namespace) -> int:
         run_eps_loc_experiments,
     )
 
-    # Set defaults for eps_loc mode
+    # Set defaults for eps_loc mode (uses small instances from EPSLOC_INSTANCES
+    # since eps_loc requires computing exact conditionals - computationally expensive)
     if args.instances is None:
         args.instances = list(EPSLOC_INSTANCES.keys())
 
-    # Validate instances
+    # Validate instances against EPSLOC_INSTANCES (not ANNEALING_INSTANCES)
     unknown = set(args.instances) - set(EPSLOC_INSTANCES.keys())
     if unknown:
         print(f"Error: Unknown instances for eps_loc mode: {unknown}")
@@ -697,17 +654,17 @@ def _run_eps_loc_mode(args: argparse.Namespace) -> int:
         args.betas = HIGH_BETA_VALUES
         if args.k_fractions is None:
             args.k_fractions = HIGH_BETA_K_FRACTIONS
-        if args.eps_loc_seeds is None:
-            args.eps_loc_seeds = HIGH_BETA_N_SEEDS
+        if args.seeds is None:
+            args.seeds = HIGH_BETA_N_SEEDS
         print(f"High-beta stress test mode: betas={args.betas}")
 
     # Set default betas (H1 + H2) - only used when instance_betas is None
     if args.betas is None:
         args.betas = sorted(set(H1_BETAS + [H2_BETA]))
 
-    # Set default seeds
-    if args.eps_loc_seeds is None:
-        args.eps_loc_seeds = DEFAULT_N_SEEDS
+    # Apply mode-specific defaults for eps_loc
+    if args.seeds is None:
+        args.seeds = DEFAULT_N_SEEDS  # 25
 
     # Set default k fractions
     if args.k_fractions is None:
@@ -729,8 +686,8 @@ def _run_eps_loc_mode(args: argparse.Namespace) -> int:
     if args.n_vars_per_context < 1:
         print(f"Error: --n-vars-per-context must be at least 1, got {args.n_vars_per_context}")
         return 1
-    if args.eps_loc_seeds < 1:
-        print(f"Error: --eps-loc-seeds must be at least 1, got {args.eps_loc_seeds}")
+    if args.seeds < 1:
+        print(f"Error: --seeds must be at least 1, got {args.seeds}")
         return 1
 
     # Handle summarize-only mode
@@ -772,7 +729,7 @@ def _run_eps_loc_mode(args: argparse.Namespace) -> int:
             n_minibatches=args.n_minibatches,
             n_contexts=args.n_contexts,
             n_vars_per_context=args.n_vars_per_context,
-            n_seeds=args.eps_loc_seeds,
+            n_seeds=args.seeds,
             skip_completed=True,  # Always skip completed configs for incremental runs
             instance_betas=instance_betas,  # Per-instance betas for regime I
             n_workers=args.n_workers,
@@ -826,7 +783,7 @@ def _print_eps_loc_config(
         print(f"Betas: {args.betas}")
 
     print(f"k/Δ fractions: {args.k_fractions}")
-    print(f"Seeds per config: {args.eps_loc_seeds}")
+    print(f"Seeds per config: {args.seeds}")
     print(f"Device: {args.device}")
     print(f"Workers: {args.n_workers}" + (" (parallel)" if args.n_workers > 1 else " (sequential)"))
     print(f"MC samples (R): {args.n_minibatches}")
@@ -837,19 +794,21 @@ def _print_eps_loc_config(
     # Calculate total configurations
     n_instances = len(args.instances)
     n_k_fracs = len(args.k_fractions)
-    n_seeds = args.eps_loc_seeds
+    n_seeds = args.seeds
 
+    assert args.betas is not None  # Set above from defaults
+    default_betas: list[float] = args.betas  # Extract for type narrowing
     if instance_betas is not None:
         # Per-instance beta count
         total = sum(
-            len(instance_betas.get(k, args.betas)) * n_k_fracs * n_seeds
+            len(instance_betas.get(k, default_betas)) * n_k_fracs * n_seeds
             for k in args.instances
         )
-        total_betas = sum(len(instance_betas.get(k, args.betas)) for k in args.instances)
+        total_betas = sum(len(instance_betas.get(k, default_betas)) for k in args.instances)
         print(f"Total runs: {total}")
         print(f"  = Σ({total_betas} betas across {n_instances} instances) × {n_k_fracs} k/Δ × {n_seeds} seeds")
     else:
-        n_betas = len(args.betas)
+        n_betas = len(default_betas)
         total = n_instances * n_betas * n_k_fracs * n_seeds
         print(f"Total runs: {total}")
         print(f"  = {n_instances} instances × {n_betas} betas × {n_k_fracs} k/Δ fractions × {n_seeds} seeds")
@@ -885,7 +844,11 @@ def _run_subset_marginal_mode(args: argparse.Namespace) -> int:
         run_subset_marginal_experiments,
     )
 
-    # Set defaults for subset_marginal mode
+    # Apply mode-specific default for seeds (subset_marginal uses 5)
+    if args.seeds is None:
+        args.seeds = 5
+
+    # Set defaults for subset_marginal mode (use smaller EPSLOC instances)
     if args.instances is None:
         args.instances = list(EPSLOC_INSTANCES.keys())
 
@@ -924,8 +887,9 @@ def _run_subset_marginal_mode(args: argparse.Namespace) -> int:
         print(f"Computed regime I betas for {len(instance_betas)} instances")
 
     # Set default betas (only used when instance_betas is None)
+    # Use same defaults as annealing mode for consistency
     if args.betas is None:
-        args.betas = [2.0, 5.0, 10.0]
+        args.betas = list(DEFAULT_BETA_MAX_VALUES)
 
     # Set default k fractions (exclude k=1.0 since that's exact Gibbs)
     if args.k_fractions is None:
@@ -953,8 +917,8 @@ def _run_subset_marginal_mode(args: argparse.Namespace) -> int:
     if args.sm_max_subsets < 1:
         print(f"Error: --sm-max-subsets must be at least 1, got {args.sm_max_subsets}")
         return 1
-    if args.sm_seeds < 1:
-        print(f"Error: --sm-seeds must be at least 1, got {args.sm_seeds}")
+    if args.seeds < 1:
+        print(f"Error: --seeds must be at least 1, got {args.seeds}")
         return 1
 
     # Handle summarize-only mode
@@ -993,7 +957,7 @@ def _run_subset_marginal_mode(args: argparse.Namespace) -> int:
             n_burnin=args.sm_n_burnin,
             n_samples=args.sm_n_samples,
             sample_spacing=args.sm_sample_spacing,
-            n_seeds=args.sm_seeds,
+            n_seeds=args.seeds,
             max_subsets_per_instance=args.sm_max_subsets,
             skip_completed=True,
             instance_betas=instance_betas,
@@ -1043,7 +1007,7 @@ def _print_subset_marginal_config(
         print(f"Betas: {args.betas}")
 
     print(f"k/Δ fractions: {args.k_fractions}")
-    print(f"Seeds per config: {args.sm_seeds}")
+    print(f"Seeds per config: {args.seeds}")
     print(f"Device: {args.device}")
     print()
     print("Chain parameters:")
@@ -1059,20 +1023,22 @@ def _print_subset_marginal_config(
     # Calculate total configurations (approximate)
     n_instances = len(args.instances)
     n_k_fracs = len(args.k_fractions)
-    n_seeds = args.sm_seeds
+    n_seeds = args.seeds
     n_subsets = args.sm_max_subsets  # Approximate
 
+    assert args.betas is not None  # Set above from defaults
+    default_betas: list[float] = args.betas  # Extract for type narrowing
     if instance_betas is not None:
         # Per-instance beta count
-        total_betas = sum(len(instance_betas.get(k, args.betas)) for k in args.instances)
+        total_betas = sum(len(instance_betas.get(k, default_betas)) for k in args.instances)
         total = sum(
-            len(instance_betas.get(k, args.betas)) * n_k_fracs * n_seeds * n_subsets
+            len(instance_betas.get(k, default_betas)) * n_k_fracs * n_seeds * n_subsets
             for k in args.instances
         )
         print(f"Total runs (approx): {total}")
         print(f"  = Σ({total_betas} betas across {n_instances} instances) × {n_k_fracs} k/Δ × {n_seeds} seeds × ~{n_subsets} subsets")
     else:
-        n_betas = len(args.betas)
+        n_betas = len(default_betas)
         total = n_instances * n_betas * n_k_fracs * n_seeds * n_subsets
         print(f"Total runs (approx): {total}")
         print(f"  = {n_instances} instances × {n_betas} betas × {n_k_fracs} k/Δ × {n_seeds} seeds × ~{n_subsets} subsets")
@@ -1104,7 +1070,6 @@ def _run_mc_sensitivity_mode(args: argparse.Namespace) -> int:
     from .mc_sensitivity_config import (
         DEFAULT_MC_SENS_K_FRACTIONS,
         DEFAULT_R_VALUES,
-        MC_SENS_INSTANCES,
     )
     from .mc_sensitivity_runner import (
         load_mc_sensitivity_results,
@@ -1112,23 +1077,27 @@ def _run_mc_sensitivity_mode(args: argparse.Namespace) -> int:
         run_mc_sensitivity_experiments,
     )
 
-    # Set default instances if not specified
+    # Apply mode-specific defaults for mc_sensitivity
+    if args.seeds is None:
+        args.seeds = 3
+
+    # Set default instances if not specified (use same instances as annealing)
     if args.instances is None:
-        args.instances = list(MC_SENS_INSTANCES.keys())
+        args.instances = list(ANNEALING_INSTANCES.keys())
 
     # Validate instances
-    unknown = set(args.instances) - set(MC_SENS_INSTANCES.keys())
+    unknown = set(args.instances) - set(ANNEALING_INSTANCES.keys())
     if unknown:
         print(f"Error: Unknown instances for mc_sensitivity mode: {unknown}")
-        print(f"Available: {list(MC_SENS_INSTANCES.keys())}")
+        print(f"Available: {list(ANNEALING_INSTANCES.keys())}")
         return 1
 
     # Set defaults
     r_values = args.r_values if args.r_values else DEFAULT_R_VALUES
     k_fractions = args.k_fractions if args.k_fractions else DEFAULT_MC_SENS_K_FRACTIONS
 
-    # Use global betas if specified, otherwise None to use per-instance betas
-    betas = args.betas
+    # Use global betas - default to standard values for consistency across modes
+    betas = args.betas if args.betas else list(DEFAULT_BETA_MAX_VALUES)
 
     # Handle summarize-only mode
     if args.summarize_only:
@@ -1152,23 +1121,18 @@ def _run_mc_sensitivity_mode(args: argparse.Namespace) -> int:
     print(f"Instances: {args.instances}")
     print(f"R values (n_minibatches): {r_values}")
     print(f"k fractions: {k_fractions}")
-    print(f"Betas: {betas if betas else 'per-instance defaults'}")
-    print(f"Contexts per (instance, beta): {args.mc_sens_n_contexts}")
-    print(f"Variables per context: {args.mc_sens_n_vars_per_context}")
-    print(f"Eps_loc seeds: {args.mc_sens_eps_loc_seeds}")
+    print(f"Betas: {betas}")
+    print(f"Contexts per (instance, beta): {args.n_contexts}")
+    print(f"Variables per context: {args.n_vars_per_context}")
+    print(f"Seeds: {args.seeds}")
     print()
 
     n_instances = len(args.instances)
     n_r = len(r_values)
     n_k = len(k_fractions)
-    n_seeds = args.mc_sens_eps_loc_seeds
-    # Estimate betas per instance
-    if betas:
-        n_betas = len(betas)
-    else:
-        # Count per-instance betas
-        n_betas = sum(len(MC_SENS_INSTANCES[k].betas) for k in args.instances)
-    total = n_instances * n_betas * n_k * n_r * n_seeds if betas else n_betas * n_k * n_r * n_seeds
+    n_seeds = args.seeds
+    n_betas = len(betas)
+    total = n_instances * n_betas * n_k * n_r * n_seeds
     print(f"Total configurations: ~{total}")
     print("=" * 60)
 
@@ -1192,9 +1156,9 @@ def _run_mc_sensitivity_mode(args: argparse.Namespace) -> int:
             r_values=r_values,
             device=args.device,
             output_path=output_path,
-            n_contexts=args.mc_sens_n_contexts,
-            n_vars_per_context=args.mc_sens_n_vars_per_context,
-            eps_loc_seeds=args.mc_sens_eps_loc_seeds,
+            n_contexts=args.n_contexts,
+            n_vars_per_context=args.n_vars_per_context,
+            eps_loc_seeds=args.seeds,
             skip_completed=True,
             n_workers=args.n_workers,
         )

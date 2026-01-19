@@ -1,5 +1,5 @@
 # final/tests/test_constants.py
-"""Tests for final/constants.py - Phase 2L validated parameters."""
+"""Tests for final/constants.py - Bang-bang schedule parameters."""
 
 import pytest
 from final import constants
@@ -91,10 +91,6 @@ class TestPerformanceConfiguration:
         """PENALTY_STRENGTH must be positive."""
         assert constants.PENALTY_STRENGTH > 0
 
-    def test_quality_threshold_above_one(self):
-        """QUALITY_THRESHOLD should be >= 1.0."""
-        assert constants.QUALITY_THRESHOLD >= 1.0
-
     def test_instance_seed_is_integer(self):
         """INSTANCE_SEED should be an integer."""
         assert isinstance(constants.INSTANCE_SEED, int)
@@ -107,32 +103,32 @@ class TestPerformanceConfiguration:
 class TestConstantsRegression:
     """Regression tests to detect accidental constant changes.
 
-    These are the Phase 2L validated parameter values that should
+    These are the validated bang-bang schedule parameter values that should
     not be changed without explicit re-validation.
     """
 
-    def test_phase2l_c_value(self):
-        """C coefficient should be 5.0 (Phase 2L validated)."""
+    def test_bangbang_c_value(self):
+        """C coefficient should be 5.0 (bang-bang schedule validated)."""
         assert constants.C == 5.0
 
-    def test_phase2l_e_value(self):
-        """E exponent should be 2 (Phase 2L validated)."""
+    def test_bangbang_e_value(self):
+        """E exponent should be 2 (bang-bang schedule validated)."""
         assert constants.E == 2
 
-    def test_phase2l_b_value(self):
-        """B base should be 0.045 (Phase 2L validated)."""
+    def test_bangbang_b_value(self):
+        """B base should be 0.045 (bang-bang schedule validated)."""
         assert constants.B == 0.045
 
-    def test_phase2l_cap_min_value(self):
-        """CAP_MIN should be 0.28 (Phase 2L validated)."""
+    def test_bangbang_cap_min_value(self):
+        """CAP_MIN should be 0.28 (bang-bang schedule validated)."""
         assert constants.CAP_MIN == 0.28
 
-    def test_phase2l_floor_value(self):
-        """FLOOR should be 0.20 (Phase 2L validated)."""
+    def test_bangbang_floor_value(self):
+        """FLOOR should be 0.20 (bang-bang schedule validated)."""
         assert constants.FLOOR == 0.20
 
-    def test_phase2l_beta_clip_factor_value(self):
-        """BETA_CLIP_FACTOR should be 0.8 (Phase 2L validated)."""
+    def test_bangbang_beta_clip_factor_value(self):
+        """BETA_CLIP_FACTOR should be 0.8 (bang-bang schedule validated)."""
         assert constants.BETA_CLIP_FACTOR == 0.8
 
     def test_annealing_beta_start(self):

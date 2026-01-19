@@ -426,10 +426,11 @@ class TestComputeDiagnosticsSudoku:
         # Instead, we test that the code path exists by importing the function
         # and verifying its docstring mentions the warning behavior.
         from final.diagnostics import compute_diagnostics_sudoku
-        assert "n > 4" in compute_diagnostics_sudoku.__doc__ or \
-               "n=4" in compute_diagnostics_sudoku.__doc__ or \
-               "very slow" in (compute_diagnostics_sudoku.__doc__ or "").lower() or \
-               "slow" in (compute_diagnostics_sudoku.__doc__ or "").lower()
+        doc = compute_diagnostics_sudoku.__doc__ or ""
+        assert "n > 4" in doc or \
+               "n=4" in doc or \
+               "very slow" in doc.lower() or \
+               "slow" in doc.lower()
 
 
 class TestComputeDiagnosticsUnified:

@@ -1,0 +1,9 @@
+schedule,overall_mean_rank,overall_mean_violations
+exact,1.5325,1.2946875
+scs,1.7125,1.3353125000000001
+beta-squared,2.755,4.3478125
+const-avgk,4.0,174.20734375
+const-10%,5.64,546.593125
+const-5%,6.325,1164.1675
+scs-front,6.985,5711.891250000001
+always-k1,7.05,5720.52484375

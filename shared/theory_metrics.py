@@ -765,12 +765,20 @@ def compute_stochastic_local_energy(
     k_actual = min(k, delta_i)
 
     # Sample k constraints from C_i specifically
-    if with_replacement:
+    # Fast paths for bang-bang schedule (k=1 or k=delta)
+    if k_actual >= delta_i:
+        # k=delta: use all constraints, no randomness needed
+        sampled_constraints = incident_indices
+    elif k_actual == 1:
+        # k=1: randint is O(1), randperm would be O(delta)
+        idx = torch.randint(0, delta_i, (1,), device=model.device)
+        sampled_constraints = incident_indices[idx]
+    elif with_replacement:
         # Sample with replacement from incident constraints
         sample_idx = torch.randint(0, delta_i, (k_actual,), device=model.device)
         sampled_constraints = incident_indices[sample_idx]
     else:
-        # Sample without replacement from incident constraints
+        # 1 < k < delta without replacement: need proper permutation
         perm = torch.randperm(delta_i, device=model.device)[:k_actual]
         sampled_constraints = incident_indices[perm]
 
@@ -1354,27 +1362,34 @@ def compute_weighted_dobrushin_norm(
     influence = torch.tanh(beta * B.float())
     influence.fill_diagonal_(0)
 
-    # Compute weighted row sums: Σ_{j≠i} c_ij · λ^(dist(j,S) - dist(i,S))
-    weighted_sums = torch.zeros(n, device=B.device)
+    # Vectorized weighted row sums: Σ_{j≠i} c_ij · λ^(dist(j,S) - dist(i,S))
+    # Create mask for finite distances
+    finite_mask = distances != float("inf")  # (n,)
 
-    for i in range(n):
-        dist_i = distances[i].item()
-        if dist_i == float("inf"):
-            continue
+    # If no finite distances, return 0
+    if not finite_mask.any():
+        return 0.0
 
-        for j in range(n):
-            if i == j:
-                continue
+    # Compute distance differences using broadcasting: (n, 1) - (1, n) → (n, n)
+    dist_i = distances.unsqueeze(1)  # (n, 1)
+    dist_j = distances.unsqueeze(0)  # (1, n)
+    dist_diff = dist_j - dist_i      # (n, n): dist(j,S) - dist(i,S)
 
-            dist_j = distances[j].item()
-            if dist_j == float("inf"):
-                continue
+    # Compute weights: λ^(dist_j - dist_i)
+    # Use exp(log(λ) * dist_diff) for numerical stability with large differences
+    weights = lambda_decay ** dist_diff  # (n, n)
 
-            c_ij = influence[i, j].item()
-            weight = lambda_decay ** (dist_j - dist_i)
-            weighted_sums[i] += c_ij * weight
+    # Create validity mask: both i and j must have finite distances, and i ≠ j
+    valid_mask = finite_mask.unsqueeze(1) & finite_mask.unsqueeze(0)  # (n, n)
+    valid_mask = valid_mask & ~torch.eye(n, dtype=torch.bool, device=B.device)
 
-    return weighted_sums.max().item()
+    # Weighted sum per row: Σ_j c_ij · weight_ij (only for valid pairs)
+    weighted_sums = (influence * weights * valid_mask).sum(dim=1)  # (n,)
+
+    # Only consider rows with finite distance for the max
+    weighted_sums_finite = torch.where(finite_mask, weighted_sums, torch.tensor(0.0, device=B.device))
+
+    return weighted_sums_finite.max().item()
 
 
 def compute_correlation_volume(

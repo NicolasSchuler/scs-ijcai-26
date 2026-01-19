@@ -605,6 +605,7 @@ class TestBaselineScheduleComparison:
         """SCS should exhibit bang-bang behavior."""
         tau, beta_max = 0.33, 10.0
         fn, t_switch = create_baseline_schedule("scs", tau=tau, beta_max=beta_max)
+        assert t_switch is not None  # SCS always has a switch point
         delta = 50
 
         # Before switch: k=1

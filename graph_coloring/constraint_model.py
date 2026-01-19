@@ -288,13 +288,16 @@ def count_conflicts(
     coloring_3d = coloring.view(batch_size, graph.n_vertices, n_colors)
     vertex_colors = coloring_3d.argmax(dim=2)  # (batch, n_vertices)
 
-    # Count conflicts
-    conflicts = torch.zeros(batch_size, device=device)
+    # Vectorized conflict counting - convert edges to tensors for batch indexing
+    edges = list(graph.edges)
+    u_nodes = torch.tensor([e[0] for e in edges], dtype=torch.long, device=device)
+    v_nodes = torch.tensor([e[1] for e in edges], dtype=torch.long, device=device)
 
-    for u, v in graph.edges:
-        # Conflict if same color on adjacent vertices
-        same_color = (vertex_colors[:, u] == vertex_colors[:, v]).float()
-        conflicts += same_color
+    # Batch comparison: (batch, n_edges) boolean tensor
+    same_color = vertex_colors[:, u_nodes] == vertex_colors[:, v_nodes]
+
+    # Sum conflicts per sample
+    conflicts = same_color.float().sum(dim=1)
 
     return conflicts
 

@@ -2,11 +2,11 @@
 Constants for IJCAI-26 SCS Experiments.
 
 This file is the SOURCE OF TRUTH for all experiment parameters.
-All values are Phase 2L validated.
+All values are validated for the bang-bang adaptive schedule.
 """
 
 # =============================================================================
-# ADAPTIVE SCHEDULE PARAMETERS (Phase 2L Validated)
+# ADAPTIVE SCHEDULE PARAMETERS (Bang-Bang Schedule)
 # =============================================================================
 # Formula: exact_frac = max(FLOOR, min(cap, B * (beta_max / (C * tau))^E))
 #          cap = CAP_MIN + (1 - CAP_MIN) * (1 - tau)
@@ -40,8 +40,8 @@ TEST_DOMAINS = {
     "sudoku": {"n": 3, "params": {}},
 }
 
-BETA_MAX_PRIMARY = [2, 5, 10]
-BETA_MAX_EXTENDED = [20, 50, 100]
+BETA_MAX_PRIMARY: list[float] = [2.0, 5.0, 10.0]
+BETA_MAX_EXTENDED: list[float] = [20.0, 50.0, 100.0]
 N_SEEDS = 5
 
 # =============================================================================
@@ -56,4 +56,14 @@ INSTANCE_SEED = 42   # Fixed seed for instance generation (reproducibility)
 
 USE_TORCH_COMPILE = True   # Enable torch.compile for PyTorch 2.0+
 PENALTY_STRENGTH = 10.0    # Energy penalty for constraint violations
-QUALITY_THRESHOLD = 1.05   # quality_ratio <= this to pass
+
+# =============================================================================
+# QUALITY PARITY (Variance-Based)
+# =============================================================================
+# Pass criterion: |V_SCS - V_exact| <= SIGMA_MULTIPLIER * σ_exact
+# This checks if SCS is within the noise band of exact Gibbs sampling.
+# Unlike the old ratio-based threshold (1.05), this properly accounts for
+# the inherent variance in MCMC sampling.
+
+SIGMA_MULTIPLIER = 2.0  # Number of standard deviations for quality parity
+

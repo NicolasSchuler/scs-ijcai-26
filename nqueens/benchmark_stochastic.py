@@ -163,6 +163,7 @@ def row_constrained_gibbs_step(
     return new_board
 
 
+@torch.inference_mode()
 def gibbs_sample(
     model: DirectNQueensModel,
     n: int,
@@ -280,6 +281,7 @@ def gibbs_sample(
     return best_v, info
 
 
+@torch.inference_mode()
 def gibbs_sample_row(
     model: DirectNQueensRowModel,
     n: int,

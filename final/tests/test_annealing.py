@@ -17,7 +17,6 @@ from final.evaluation.annealing_runner import (
     _AnnealingTask,
     _annealing_worker,
     _append_jsonl,
-    _append_result_locked,
     _format_time,
     _get_completed_runs,
     _print_progress,
@@ -61,11 +60,21 @@ class TestInstanceConfig:
         """InstanceConfig should be immutable."""
         config = InstanceConfig("nqueens", 50, "NQ-50", {})
         with pytest.raises(AttributeError):
-            config.n = 100
+            config.n = 100  # type: ignore[misc]  # Intentional mutation test
 
     def test_annealing_instances_registry(self):
         """ANNEALING_INSTANCES should have expected keys."""
-        expected_keys = {"gc-100", "sat-100", "sudoku-9", "nq-50"}
+        expected_keys = {
+            # Original instances
+            "gc-100", "sat-100", "sudoku-9", "nq-50",
+            # Hard SAT instances (phase transition)
+            "sat-100-hard-4.0", "sat-100-hard-4.1", "sat-100-hard-4.26",
+            "sat-150-hard-4.0", "sat-150-hard-4.1", "sat-150-hard-4.26",
+            # Hard GC instances (3-colorability phase transition)
+            "gc-100-hard-4.03", "gc-100-hard-4.5", "gc-150-hard-4.03",
+            # Pilot-calibrated instances
+            "gc-planted-500", "sudoku-9-g0.20", "sudoku-9-g0.15",
+        }
         assert set(ANNEALING_INSTANCES.keys()) == expected_keys
 
 
@@ -285,7 +294,7 @@ class TestJSONLIO:
         _append_jsonl(result, path)
 
         completed = _get_completed_runs(path)
-        assert ("GC-100", 5.0, 7, "scs") in completed
+        assert ("GC-100", 5.0, 7, "scs", None) in completed
 
     def test_load_results_jsonl(self, tmp_path):
         """load_results_jsonl should load all results."""
@@ -378,8 +387,8 @@ class TestPrintSummary:
         assert "EXPERIMENT SUMMARY" in captured.out
         assert "Test" in captured.out
 
-    def test_quality_ratio_both_zero_violations(self, capsys):
-        """When both exact and scs achieve 0 violations, quality ratio should be 1.0."""
+    def test_quality_parity_both_zero_violations(self, capsys):
+        """When both exact and scs achieve 0 violations, quality margin should be 0."""
         results = [
             AnnealingRunResult(
                 instance_label="Perfect",
@@ -393,6 +402,7 @@ class TestPrintSummary:
                 time_sec=1.0,
                 time_constraint_checks_sec=0.5,
                 tau=1.0,
+                final_violations_per_particle=[0.0, 0.0, 0.0],  # Needed for variance calc
             ),
             AnnealingRunResult(
                 instance_label="Perfect",
@@ -407,20 +417,21 @@ class TestPrintSummary:
                 time_constraint_checks_sec=0.3,
                 tau=1.0,
                 t_switch=0.8,
+                final_violations_per_particle=[0.0, 0.0, 0.0],
             ),
         ]
         print_summary(results)
         captured = capsys.readouterr()
-        # Should show quality ratio of 1.0 (not inf), and pass
-        assert "1.000x" in captured.out
-        assert "infx" not in captured.out
-        # Should pass since 1.0 <= 1.05
+        # With variance-based metrics, perfect results should show margin near 0
+        # and pass the quality parity check
+        assert "+0.000" in captured.out or "0.000" in captured.out
+        # Should pass (margin 0 <= any threshold)
         lines = captured.out.split("\n")
-        ratio_line = [l for l in lines if "Perfect" in l and "100.0" in l]
-        assert len(ratio_line) >= 1
-        # The line containing quality/cost should end with Y (pass)
-        for line in ratio_line:
-            if "1.000x" in line:
+        parity_line = [l for l in lines if "Perfect" in l and "100.0" in l]
+        assert len(parity_line) >= 1
+        # The quality parity line should show pass (Y)
+        for line in parity_line:
+            if "0.000" in line:
                 assert line.strip().endswith("Y")
 
 
@@ -505,8 +516,8 @@ class TestDefaultValues:
         assert DEFAULT_BETA_MAX_VALUES == [1.0, 2.0, 5.0, 10.0]
 
     def test_default_n_seeds(self):
-        """Default n_seeds should be 20."""
-        assert DEFAULT_N_SEEDS == 20
+        """Default n_seeds should be 25."""
+        assert DEFAULT_N_SEEDS == 25
 
     def test_all_instances_have_required_fields(self):
         """All instances should have required fields."""
@@ -797,6 +808,7 @@ class TestAnnealingTask:
     def test_task_creation(self):
         """_AnnealingTask should be created with all fields."""
         task = _AnnealingTask(
+            task_id=0,
             instance_label="NQ-50",
             domain="nqueens",
             n=50,
@@ -817,6 +829,7 @@ class TestAnnealingTask:
     def test_task_frozen(self):
         """_AnnealingTask should be immutable."""
         task = _AnnealingTask(
+            task_id=0,
             instance_label="NQ-50",
             domain="nqueens",
             n=50,
@@ -829,11 +842,12 @@ class TestAnnealingTask:
             n_particles=32,
         )
         with pytest.raises(AttributeError):
-            task.beta_max = 10.0
+            task.beta_max = 10.0  # type: ignore[misc]  # Intentional mutation test
 
     def test_task_hashable(self):
         """_AnnealingTask should be hashable (frozen dataclass)."""
         task = _AnnealingTask(
+            task_id=0,
             instance_label="NQ-50",
             domain="nqueens",
             n=50,
@@ -856,6 +870,7 @@ class TestAnnealingWorker:
     def test_worker_returns_result(self):
         """_annealing_worker should return AnnealingRunResult."""
         task = _AnnealingTask(
+            task_id=0,
             instance_label="NQ-4",
             domain="nqueens",
             n=4,
@@ -875,6 +890,7 @@ class TestAnnealingWorker:
     def test_worker_scs_schedule(self):
         """_annealing_worker should handle SCS schedules."""
         task = _AnnealingTask(
+            task_id=0,
             instance_label="NQ-4",
             domain="nqueens",
             n=4,
@@ -893,6 +909,7 @@ class TestAnnealingWorker:
     def test_worker_with_inst_params(self):
         """_annealing_worker should reconstruct inst_params correctly."""
         task = _AnnealingTask(
+            task_id=0,
             instance_label="GC-4",
             domain="gc",
             n=4,
@@ -906,59 +923,6 @@ class TestAnnealingWorker:
         )
         result = _annealing_worker(task, "cpu")
         assert result.domain == "gc"
-
-
-class TestAppendResultLocked:
-    """Tests for _append_result_locked function with file locking."""
-
-    def test_creates_file_and_writes(self, tmp_path):
-        """_append_result_locked should create file and write result."""
-        path = tmp_path / "subdir" / "results.jsonl"
-        result = AnnealingRunResult(
-            instance_label="Test",
-            domain="nqueens",
-            n=4,
-            beta_max=2.0,
-            seed=0,
-            schedule_type="exact",
-            final_violations=0.0,
-            total_constraint_checks=100,
-            time_sec=0.1,
-            time_constraint_checks_sec=0.05,
-            tau=1.0,
-        )
-
-        _append_result_locked(result, path)
-
-        assert path.exists()
-        with open(path) as f:
-            line = f.readline()
-            parsed = json.loads(line)
-            assert parsed["instance_label"] == "Test"
-
-    def test_appends_multiple_results(self, tmp_path):
-        """_append_result_locked should append multiple results."""
-        path = tmp_path / "results.jsonl"
-
-        for i in range(3):
-            result = AnnealingRunResult(
-                instance_label=f"Test-{i}",
-                domain="nqueens",
-                n=4,
-                beta_max=2.0,
-                seed=i,
-                schedule_type="exact",
-                final_violations=float(i),
-                total_constraint_checks=100,
-                time_sec=0.1,
-                time_constraint_checks_sec=0.05,
-                tau=1.0,
-            )
-            _append_result_locked(result, path)
-
-        with open(path) as f:
-            lines = f.readlines()
-            assert len(lines) == 3
 
 
 class TestParallelExecution:
@@ -1179,3 +1143,224 @@ class TestParallelIntegration:
         # Verify both instances present
         labels = {r.instance_label for r in results}
         assert labels == {"NQ-4", "NQ-5"}
+
+
+# =============================================================================
+# Hard Instance Tests
+# =============================================================================
+
+
+class TestHardInstancesConfig:
+    """Tests for hard instance configuration (phase transition SAT & GC)."""
+
+    def test_hard_instance_keys_exist(self):
+        """ANNEALING_INSTANCES should include hard instance keys."""
+        from final.evaluation.annealing_config import HARD_INSTANCE_KEYS
+
+        for key in HARD_INSTANCE_KEYS:
+            assert key in ANNEALING_INSTANCES, f"Missing hard instance: {key}"
+
+    def test_hard_sat_instances_have_high_alpha(self):
+        """Hard SAT instances should have alpha >= 4.0."""
+        hard_sat_keys = [k for k in ANNEALING_INSTANCES if k.startswith("sat-") and "hard" in k]
+        assert len(hard_sat_keys) == 6, "Expected 6 hard SAT instances"
+
+        for key in hard_sat_keys:
+            config = ANNEALING_INSTANCES[key]
+            alpha = config.params.get("alpha", 0)
+            assert alpha >= 4.0, f"{key} should have alpha >= 4.0, got {alpha}"
+
+    def test_hard_sat_alphas_cover_phase_transition(self):
+        """Hard SAT instances should cover alpha values 4.0, 4.1, and 4.26."""
+        alphas = set()
+        for key in ANNEALING_INSTANCES:
+            if key.startswith("sat-") and "hard" in key:
+                alphas.add(ANNEALING_INSTANCES[key].params.get("alpha"))
+
+        assert 4.0 in alphas, "Should include alpha=4.0"
+        assert 4.1 in alphas, "Should include alpha=4.1"
+        assert 4.26 in alphas, "Should include alpha=4.26 (phase transition)"
+
+    def test_hard_gc_instances_use_threshold_edge_density(self):
+        """Hard GC instances should use edge probabilities at 3-colorability threshold.
+
+        The 3-colorability phase transition occurs at average degree c ≈ 4.03.
+        For G(n,p): c = p(n-1), so p ≈ 4.03/(n-1).
+        """
+        hard_gc_keys = [k for k in ANNEALING_INSTANCES if k.startswith("gc-") and "hard" in k]
+        assert len(hard_gc_keys) == 3, "Expected 3 hard GC instances"
+
+        for key in hard_gc_keys:
+            config = ANNEALING_INSTANCES[key]
+            p = config.params.get("p", 0)
+            n = config.n
+            avg_degree = p * (n - 1)
+
+            # Average degree should be near phase transition (4.03-4.5)
+            assert 3.9 <= avg_degree <= 4.6, (
+                f"{key}: avg_degree={avg_degree:.2f} should be near phase transition (4.03-4.5)"
+            )
+            assert config.params.get("q") == 3, f"{key} should have q=3"
+
+    def test_hard_instances_have_correct_sizes(self):
+        """Hard instances should exist at both n=100 and n=150."""
+        sizes = {"sat": set(), "gc": set()}
+        for key in ANNEALING_INSTANCES:
+            if "hard" in key:
+                config = ANNEALING_INSTANCES[key]
+                sizes[config.domain].add(config.n)
+
+        assert 100 in sizes["sat"], "SAT should have n=100 hard instances"
+        assert 150 in sizes["sat"], "SAT should have n=150 hard instances"
+        assert 100 in sizes["gc"], "GC should have n=100 hard instances"
+        assert 150 in sizes["gc"], "GC should have n=150 hard instances"
+
+
+class TestPlantedGraphGenerator:
+    """Tests for planted colorable graph generator."""
+
+    def test_planted_graph_is_q_colorable(self):
+        """Planted graph should be q-colorable by construction.
+
+        Note: We verify this by checking that no edges exist within color classes
+        (which is guaranteed by construction), NOT by running greedy coloring.
+        Greedy coloring may use more colors than optimal.
+        """
+        import random
+        from graph_coloring.graph_generator import generate_planted_colorable
+
+        # Use same seed to reconstruct the planted coloring
+        random.seed(42)
+        n, q = 50, 3
+        color_assignment = [random.randint(0, q - 1) for _ in range(n)]
+
+        # Reset seed for graph generation
+        graph = generate_planted_colorable(n=n, q=q, edge_density=0.5, seed=42)
+
+        # Verify no edges within same color class (this is what makes it q-colorable)
+        for u, v in graph.edges:
+            assert color_assignment[u] != color_assignment[v], (
+                f"Edge ({u}, {v}) connects vertices with same color {color_assignment[u]}"
+            )
+
+        # Verify graph metadata
+        assert graph.n_colors == q
+        assert graph.graph_type == "planted_colorable"
+
+    def test_planted_graph_has_edges(self):
+        """Planted graph should have reasonable number of edges."""
+        from graph_coloring.graph_generator import generate_planted_colorable
+
+        graph = generate_planted_colorable(n=100, q=3, edge_density=0.5, seed=42)
+
+        # With n=100, q=3, roughly 2/3 of pairs are inter-class
+        # Expected edges ≈ 0.5 × (2/3) × C(100,2) ≈ 1650
+        assert graph.n_edges > 500, f"Too few edges: {graph.n_edges}"
+        assert graph.n_edges < 3000, f"Too many edges: {graph.n_edges}"
+
+    def test_planted_graph_deterministic(self):
+        """Same seed should produce same graph."""
+        from graph_coloring.graph_generator import generate_planted_colorable
+
+        g1 = generate_planted_colorable(n=50, q=3, edge_density=0.5, seed=123)
+        g2 = generate_planted_colorable(n=50, q=3, edge_density=0.5, seed=123)
+
+        assert g1.n_vertices == g2.n_vertices
+        assert g1.n_edges == g2.n_edges
+        assert g1.edges == g2.edges
+
+    def test_planted_graph_different_seeds(self):
+        """Different seeds should produce different graphs."""
+        from graph_coloring.graph_generator import generate_planted_colorable
+
+        g1 = generate_planted_colorable(n=50, q=3, edge_density=0.5, seed=1)
+        g2 = generate_planted_colorable(n=50, q=3, edge_density=0.5, seed=2)
+
+        # Very unlikely to have same edges with different seeds
+        assert g1.edges != g2.edges
+
+    def test_planted_graph_validates_params(self):
+        """Planted graph generator should validate parameters."""
+        from graph_coloring.graph_generator import generate_planted_colorable
+
+        with pytest.raises(ValueError):
+            generate_planted_colorable(n=50, q=1, edge_density=0.5, seed=42)  # q < 2
+
+        with pytest.raises(ValueError):
+            generate_planted_colorable(n=50, q=3, edge_density=0, seed=42)  # density = 0
+
+        with pytest.raises(ValueError):
+            generate_planted_colorable(n=50, q=3, edge_density=1.5, seed=42)  # density > 1
+
+
+class TestHardInstancesIntegration:
+    """Integration tests for hard instances in annealing experiments."""
+
+    def test_hard_sat_instance_runs(self, tmp_path):
+        """Hard SAT instance should run without errors."""
+        output_path = tmp_path / "results.jsonl"
+
+        # Use small n for fast test, but high alpha
+        config = InstanceConfig(
+            domain="sat",
+            n=20,  # Small for testing
+            label="SAT-20-hard",
+            params={"alpha": 4.0},
+        )
+
+        results = run_annealing_with_configs(
+            configs=[config],
+            beta_max_values=[5.0],
+            n_seeds=1,
+            device="cpu",
+            output_path=output_path,
+            warmup=False,
+            n_sweeps=10,
+            n_particles=4,
+        )
+
+        assert len(results) == 2  # exact + scs
+        for r in results:
+            assert r.final_violations >= 0  # May have violations at phase transition
+
+    def test_threshold_gc_instance_runs(self, tmp_path):
+        """Threshold GC instance should run without errors."""
+        output_path = tmp_path / "results.jsonl"
+
+        # Use edge probability at 3-colorability threshold: p = 4.03/(n-1)
+        # For n=20: p ≈ 0.212
+        config = InstanceConfig(
+            domain="gc",
+            n=20,  # Small for testing
+            label="GC-20-threshold",
+            params={"q": 3, "p": 0.212},  # avg_degree ≈ 4.03
+        )
+
+        results = run_annealing_with_configs(
+            configs=[config],
+            beta_max_values=[5.0],
+            n_seeds=1,
+            device="cpu",
+            output_path=output_path,
+            warmup=False,
+            n_sweeps=10,
+            n_particles=4,
+        )
+
+        assert len(results) == 2  # exact + scs
+        for r in results:
+            assert r.final_violations >= 0
+
+    def test_hard_instance_tau_computation(self):
+        """Tau should be computed correctly for hard instances."""
+        from final.domains import compute_tau
+
+        # Hard SAT instance
+        result = compute_tau("sat", 50, alpha=4.0)
+        assert result.tau > 0
+        assert result.delta_max > 0
+
+        # Threshold GC instance (p = 4.03/49 ≈ 0.082)
+        result = compute_tau("gc", 50, q=3, p=0.082)
+        assert result.tau > 0
+        assert result.delta_max > 0

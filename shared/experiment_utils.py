@@ -155,11 +155,13 @@ def bootstrap_ci(
         val = data[0] if data else 0.0
         return (val, val)
 
-    data_arr = np.array(data)
-    means = [
-        np.mean(np.random.choice(data_arr, len(data_arr), replace=True))
-        for _ in range(n_bootstrap)
-    ]
+    data_arr = np.asarray(data, dtype=float)
+    n = int(data_arr.shape[0])
+
+    # Vectorized bootstrap: sample all indices in one shot, then mean over axis=1.
+    idx = np.random.randint(0, n, size=(n_bootstrap, n))
+    means = data_arr[idx].mean(axis=1)
+
     alpha = (1 - ci) / 2
     return (
         float(np.percentile(means, alpha * 100)),
@@ -191,7 +193,7 @@ def save_checkpoint(
         "results": results,
     }
     with open(checkpoint_path, "w") as f:
-        json.dump(checkpoint_data, f, indent=2)
+        json.dump(checkpoint_data, f, separators=(",", ":"))
 
 
 def setup_output_paths(
@@ -228,7 +230,7 @@ def save_results(output_path: Path, output: dict[str, Any]) -> None:
         output: Complete experiment output dictionary
     """
     with open(output_path, "w") as f:
-        json.dump(output, f, indent=2)
+        json.dump(output, f, separators=(",", ":"))
     print(f"\nResults saved to: {output_path}")
 
 

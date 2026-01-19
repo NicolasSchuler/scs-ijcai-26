@@ -245,10 +245,21 @@ def set_incident_sampling(
         return saved_indices, saved_scale
 
     k_actual = min(int(k), delta_i)
-    if with_replacement:
+
+    # Fast paths for bang-bang schedule (k=1 or k=delta)
+    if k_actual >= delta_i:
+        # k=delta: use all constraints, no randomness needed (sum is commutative)
+        sampled_constraints = incident
+    elif k_actual == 1:
+        # k=1: randint is O(1), randperm would be O(delta)
+        # Note: k=1 without replacement is identical to with replacement
+        idx = torch.randint(0, delta_i, (1,), device=model.device)
+        sampled_constraints = incident[idx]
+    elif with_replacement:
         sample_idx = torch.randint(0, delta_i, (k_actual,), device=model.device)
         sampled_constraints = incident[sample_idx]
     else:
+        # 1 < k < delta without replacement: need proper permutation
         perm = torch.randperm(delta_i, device=model.device)[:k_actual]
         sampled_constraints = incident[perm]
 

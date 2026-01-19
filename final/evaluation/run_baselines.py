@@ -34,20 +34,24 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import fcntl
+import hashlib
+import itertools
 import json
 import multiprocessing as mp
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass
+import traceback
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
+
+from final._types import BaselineScheduleType, DomainType
 
 import numpy as np
 import torch
 
-from final.constants import N_PARTICLES, N_SWEEPS
+from final.constants import N_PARTICLES, N_SWEEPS, SIGMA_MULTIPLIER
 from final.domains import get_tau
 from final.schedule import BASELINE_SCHEDULE_TYPES, create_baseline_schedule
 from final.test_harness import run_single_test
@@ -58,6 +62,20 @@ from .annealing_config import (
     DEFAULT_BETA_MAX_VALUES,
     DEFAULT_N_SEEDS,
     InstanceConfig,
+)
+from .cli_common import (
+    add_beta_max_args,
+    add_checkpoint_args,
+    add_control_flags,
+    add_device_args,
+    add_execution_args,
+    add_output_args,
+    add_seeds_arg,
+)
+from .parallel_io import (
+    append_to_task_file,
+    make_run_id,
+    merge_task_files,
 )
 
 
@@ -76,26 +94,29 @@ class _BaselineTask:
     """
 
     instance_label: str
-    domain: str
+    domain: DomainType
     n: int
     inst_params: tuple[tuple[str, Any], ...]  # frozen dict for hashing
     beta_max: float
     seed: int
-    schedule_type: str
+    schedule_type: BaselineScheduleType
     run_seed: int  # pre-computed deterministic seed
     tau: float
+    task_id: int  # Per-task ID for temp file naming
+    instance_seed: int | None = None  # Instance generation seed (E5 multi-instance)
 
 
 def _compute_deterministic_seed(seed: int, beta_max: float) -> int:
-    """Compute reproducible seed from task identity.
+    """Compute a collision-resistant deterministic seed from task identity.
 
-    Uses counter-based seeding for backwards compatibility with eps_loc_runner:
-    seed = seed * 10000 + int(beta_max * 100)
+    We avoid int(beta_max*100) because callers may provide densely spaced beta_max
+    values (<0.01 apart), which would collide.
 
-    This ensures the same (seed, beta_max) always produces the same random seed,
-    regardless of parallelization order.
+    Note: we intentionally do *not* include schedule_type so different schedules
+    are compared under identical RNG streams.
     """
-    return seed * 10000 + int(beta_max * 100)
+    key = f"baselines|seed={seed}|beta_max_hex={float(beta_max).hex()}"
+    return int(hashlib.sha256(key.encode()).hexdigest()[:8], 16)
 
 
 # =============================================================================
@@ -123,6 +144,7 @@ def run_baseline_comparison(
     n_particles: int = N_PARTICLES,
     progress_callback: Callable[[str], None] | None = None,
     n_workers: int = 1,
+    checkpoint_interval_sweeps: int = 50,
 ) -> list[AnnealingRunResult]:
     """
     Run baseline schedule comparison experiments.
@@ -140,6 +162,8 @@ def run_baseline_comparison(
         progress_callback: Optional callback for progress messages
         n_workers: Number of parallel workers. Default 1 (sequential).
             Set to number of CPU cores for maximum parallelism.
+        checkpoint_interval_sweeps: Sweeps between checkpoint records for
+            compute-aware metrics (TTT, TTS, AUC).
 
     Returns:
         List of all run results.
@@ -160,7 +184,17 @@ def run_baseline_comparison(
             f"Available: {BASELINE_SCHEDULE_TYPES}"
         )
 
-    configs = [ANNEALING_INSTANCES[k] for k in instances]
+    configs = [
+        InstanceConfig(
+            domain=ANNEALING_INSTANCES[k].domain,
+            n=ANNEALING_INSTANCES[k].n,
+            label=ANNEALING_INSTANCES[k].label,
+            key=k,
+            params=ANNEALING_INSTANCES[k].params,
+            instance_seed=ANNEALING_INSTANCES[k].instance_seed,
+        )
+        for k in instances
+    ]
 
     return run_baselines_with_configs(
         configs=configs,
@@ -174,6 +208,7 @@ def run_baseline_comparison(
         n_particles=n_particles,
         progress_callback=progress_callback,
         n_workers=n_workers,
+        checkpoint_interval_sweeps=checkpoint_interval_sweeps,
     )
 
 
@@ -189,6 +224,7 @@ def run_baselines_with_configs(
     n_particles: int = N_PARTICLES,
     progress_callback: Callable[[str], None] | None = None,
     n_workers: int = 1,
+    checkpoint_interval_sweeps: int = 50,
 ) -> list[AnnealingRunResult]:
     """
     Run baseline comparison with explicit InstanceConfig objects.
@@ -231,10 +267,8 @@ def run_baselines_with_configs(
     log(f"  Schedules: {schedule_types}")
     log(f"  Beta_max values: {beta_max_values}")
     log(f"  Seeds: {n_seeds}")
-    if n_workers > 1:
-        log(f"  Workers: {n_workers} (parallel)")
-    else:
-        log(f"  Workers: 1 (sequential)")
+    workers_desc = f"{n_workers} (parallel)" if n_workers > 1 else "1 (sequential)"
+    log(f"  Workers: {workers_desc}")
 
     # Warmup (always in main process before spawning workers)
     if warmup:
@@ -249,20 +283,32 @@ def run_baselines_with_configs(
     # Create executor once outside all loops (hoisted for efficiency)
     executor = None
     if n_workers > 1:
-        mp_context = mp.get_context("fork")
+        mp_context = mp.get_context("spawn")
         executor = ProcessPoolExecutor(max_workers=n_workers, mp_context=mp_context)
 
     try:
         for inst in configs:
-            tau = get_tau(inst.domain, inst.n, **inst.params)
+            tau = get_tau(
+                inst.domain,
+                inst.n,
+                instance_seed=inst.instance_seed,
+                **inst.params,
+            )
             log(f"\n=== {inst.label} (tau={tau:.3f}) ===")
 
             # Build task list for this instance (filtering completed)
             tasks: list[_BaselineTask] = []
+            task_id = 0  # Per-instance task ID for temp file naming
             for beta_max in beta_max_values:
                 for schedule_type in schedule_types:
                     for seed in range(n_seeds):
-                        key = (inst.label, beta_max, seed, schedule_type)
+                        key = (
+                            inst.label,
+                            beta_max,
+                            seed,
+                            schedule_type,
+                            inst.instance_seed,
+                        )
                         if key in completed:
                             run_idx += 1
                             continue
@@ -275,10 +321,13 @@ def run_baselines_with_configs(
                             inst_params=tuple(inst.params.items()),
                             beta_max=beta_max,
                             seed=seed,
-                            schedule_type=schedule_type,
+                            schedule_type=cast(BaselineScheduleType, schedule_type),
                             run_seed=run_seed,
                             tau=tau,
+                            instance_seed=inst.instance_seed,
+                            task_id=task_id,
                         ))
+                        task_id += 1
 
             if not tasks:
                 log(f"  All configurations already completed")
@@ -288,33 +337,60 @@ def run_baselines_with_configs(
 
             # Execute tasks
             if executor is not None:
-                # Parallel execution
-                futures = {
-                    executor.submit(
-                        _baseline_worker, task, n_sweeps, n_particles, device
-                    ): task
-                    for task in tasks
-                }
-                for future in as_completed(futures):
-                    task = futures[future]
-                    try:
-                        result = future.result()
-                        _append_jsonl_locked(result, output_path)
-                        results.append(result)
-                        run_idx += 1
-                        _print_progress(
-                            run_idx, total_runs, task.instance_label,
-                            task.beta_max, task.schedule_type, t_start
-                        )
-                    except Exception as e:
-                        log(f"ERROR: {task.instance_label} {task.schedule_type} "
-                            f"beta={task.beta_max} seed={task.seed}: {e}")
+                # Parallel execution: workers write to per-task temp files
+                chunksize = 4
+                n_tasks_for_instance = len(tasks)
+                run_id = make_run_id()
+                try:
+                    for task, result, err in executor.map(
+                        _baseline_worker_safe,
+                        tasks,
+                        itertools.repeat(n_sweeps),
+                        itertools.repeat(n_particles),
+                        itertools.repeat(device),
+                        itertools.repeat(output_path),
+                        itertools.repeat(run_id),
+                        itertools.repeat(checkpoint_interval_sweeps),
+                        chunksize=chunksize,
+                    ):
+                        if err is None and result is not None:
+                            # Result already written to temp file by worker
+                            results.append(result)
+                            run_idx += 1
+                            _print_progress(
+                                run_idx,
+                                total_runs,
+                                task.instance_label,
+                                task.beta_max,
+                                task.schedule_type,
+                                t_start,
+                            )
+                        else:
+                            log(
+                                f"ERROR: {task.instance_label} {task.schedule_type} "
+                                f"beta={task.beta_max} seed={task.seed}: {err}"
+                            )
+                            run_idx += 1
+                except KeyboardInterrupt:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    executor.shutdown(wait=True)
+                    lines_merged = merge_task_files(
+                        output_path, n_tasks=n_tasks_for_instance, run_id=run_id
+                    )
+                    log(f"  Merged {lines_merged} results from temp files (interrupt)")
+                    raise
+                else:
+                    # Merge temp files into final output
+                    lines_merged = merge_task_files(
+                        output_path, n_tasks=n_tasks_for_instance, run_id=run_id
+                    )
+                    log(f"  Merged {lines_merged} results from temp files")
             else:
                 # Sequential execution (original behavior)
                 for task in tasks:
                     result = _run_single(
                         inst, task.beta_max, task.seed, task.schedule_type,
-                        tau, device, n_sweeps, n_particles
+                        tau, device, n_sweeps, n_particles, checkpoint_interval_sweeps
                     )
                     _append_jsonl(result, output_path)
                     results.append(result)
@@ -345,6 +421,7 @@ def _run_single(
     device: str,
     n_sweeps: int = N_SWEEPS,
     n_particles: int = N_PARTICLES,
+    checkpoint_interval_sweeps: int = 50,
 ) -> AnnealingRunResult:
     """Run single test and return result."""
     schedule_fn, t_switch = create_baseline_schedule(
@@ -353,7 +430,7 @@ def _run_single(
         beta_max=beta_max,
     )
 
-    violations, checks, time_sec, time_constraint_sec = run_single_test(
+    result = run_single_test(
         domain=inst.domain,
         n=inst.n,
         tau=tau,
@@ -361,24 +438,35 @@ def _run_single(
         schedule_fn=schedule_fn,
         n_sweeps=n_sweeps,
         n_particles=n_particles,
+        checkpoint_interval_sweeps=checkpoint_interval_sweeps,
         device=device,
         seed=seed,
+        instance_seed=inst.instance_seed,
         **inst.params,
     )
 
+    # Convert CheckpointRecord objects to dicts for JSON serialization
+    checkpoints_dicts = None
+    if result.checkpoints is not None:
+        checkpoints_dicts = [asdict(cp) for cp in result.checkpoints]
+
     return AnnealingRunResult(
         instance_label=inst.label,
+        instance_key=inst.key,
+        instance_seed=inst.instance_seed,
         domain=inst.domain,
         n=inst.n,
         beta_max=beta_max,
         seed=seed,
         schedule_type=schedule_type,
-        final_violations=violations,
-        total_constraint_checks=checks,
-        time_sec=time_sec,
-        time_constraint_checks_sec=time_constraint_sec,
+        final_violations=result.final_violations_mean,
+        final_violations_per_particle=result.final_violations_per_particle,
+        total_constraint_checks=result.total_constraint_checks,
+        time_sec=result.time_sec,
+        time_constraint_checks_sec=result.time_constraint_sec,
         tau=tau,
         t_switch=t_switch,
+        checkpoints=checkpoints_dicts,
     )
 
 
@@ -389,29 +477,12 @@ def _append_jsonl(result: AnnealingRunResult, path: Path) -> None:
         f.write(json.dumps(result.to_dict()) + "\n")
 
 
-def _append_jsonl_locked(result: AnnealingRunResult, path: Path) -> None:
-    """Append result to JSONL with file locking for multi-process safety.
-
-    Uses fcntl.flock for POSIX-compatible exclusive locking. This ensures
-    concurrent worker processes don't corrupt the output file.
-
-    Note: fcntl.flock is POSIX-only (Linux, macOS). Windows is not supported.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try:
-            f.write(json.dumps(result.to_dict()) + "\n")
-            f.flush()
-        finally:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-
-
 def _baseline_worker(
     task: _BaselineTask,
     n_sweeps: int,
     n_particles: int,
     device: str,
+    checkpoint_interval_sweeps: int = 50,
 ) -> AnnealingRunResult:
     """Worker function for parallel baseline execution.
 
@@ -424,10 +495,17 @@ def _baseline_worker(
         n_sweeps: Number of Gibbs sweeps per run
         n_particles: Number of parallel chains
         device: PyTorch device string
+        checkpoint_interval_sweeps: Sweeps between checkpoint records
 
     Returns:
         AnnealingRunResult with computed metrics
     """
+    try:
+        torch.set_num_threads(2)
+        torch.set_num_interop_threads(2)
+    except Exception:
+        pass
+
     # Set deterministic seeds for reproducibility
     torch.manual_seed(task.run_seed)
     np.random.seed(task.run_seed)
@@ -440,7 +518,7 @@ def _baseline_worker(
     )
 
     # Run the test (creates its own model instance internally)
-    violations, checks, time_sec, time_constraint_sec = run_single_test(
+    result = run_single_test(
         domain=task.domain,
         n=task.n,
         tau=task.tau,
@@ -448,25 +526,60 @@ def _baseline_worker(
         schedule_fn=schedule_fn,
         n_sweeps=n_sweeps,
         n_particles=n_particles,
+        checkpoint_interval_sweeps=checkpoint_interval_sweeps,
         device=device,
         seed=task.seed,
+        instance_seed=task.instance_seed,
         **dict(task.inst_params),
     )
 
+    # Convert CheckpointRecord objects to dicts for JSON serialization
+    checkpoints_dicts = None
+    if result.checkpoints is not None:
+        checkpoints_dicts = [asdict(cp) for cp in result.checkpoints]
+
     return AnnealingRunResult(
         instance_label=task.instance_label,
+        instance_seed=task.instance_seed,
         domain=task.domain,
         n=task.n,
         beta_max=task.beta_max,
         seed=task.seed,
         schedule_type=task.schedule_type,
-        final_violations=violations,
-        total_constraint_checks=checks,
-        time_sec=time_sec,
-        time_constraint_checks_sec=time_constraint_sec,
+        final_violations=result.final_violations_mean,
+        final_violations_per_particle=result.final_violations_per_particle,
+        total_constraint_checks=result.total_constraint_checks,
+        time_sec=result.time_sec,
+        time_constraint_checks_sec=result.time_constraint_sec,
         tau=task.tau,
         t_switch=t_switch,
+        checkpoints=checkpoints_dicts,
     )
+
+
+def _baseline_worker_safe(
+    task: _BaselineTask,
+    n_sweeps: int,
+    n_particles: int,
+    device: str,
+    output_path: Path,
+    run_id: str,
+    checkpoint_interval_sweeps: int = 50,
+) -> tuple[_BaselineTask, AnnealingRunResult | None, str | None]:
+    """Safe wrapper for executor.map() so one failure doesn't abort the whole run.
+
+    Each task writes to its own temp file (output_path.run{run_id}.task{task_id}.tmp),
+    eliminating lock contention when running with many workers.
+    """
+    try:
+        result = _baseline_worker(
+            task, n_sweeps, n_particles, device, checkpoint_interval_sweeps
+        )
+        # Write to task-specific temp file (no locking needed)
+        append_to_task_file(result, output_path, task.task_id, run_id=run_id)
+        return task, result, None
+    except Exception:
+        return task, None, traceback.format_exc()
 
 
 def _get_completed_runs(path: Path) -> set[tuple]:
@@ -479,7 +592,13 @@ def _get_completed_runs(path: Path) -> set[tuple]:
             if line.strip():
                 d = json.loads(line)
                 completed.add(
-                    (d["instance_label"], d["beta_max"], d["seed"], d["schedule_type"])
+                    (
+                        d["instance_label"],
+                        d["beta_max"],
+                        d["seed"],
+                        d["schedule_type"],
+                        d.get("instance_seed"),
+                    )
                 )
     return completed
 
@@ -510,7 +629,12 @@ def _run_warmup(configs: list[InstanceConfig], device: str, n_particles: int) ->
     from final.schedule import create_schedule_fn
 
     for inst in configs:
-        tau = get_tau(inst.domain, inst.n, **inst.params)
+        tau = get_tau(
+            inst.domain,
+            inst.n,
+            instance_seed=inst.instance_seed,
+            **inst.params,
+        )
         schedule_fn = create_schedule_fn(tau, 10.0)
 
         _ = run_single_test(
@@ -523,6 +647,7 @@ def _run_warmup(configs: list[InstanceConfig], device: str, n_particles: int) ->
             n_particles=min(4, n_particles),
             device=device,
             seed=0,
+            instance_seed=inst.instance_seed,
             **inst.params,
         )
 
@@ -544,8 +669,12 @@ def load_results_jsonl(filepath: Path) -> list[AnnealingRunResult]:
 
 
 def print_summary(results: list[AnnealingRunResult]) -> None:
-    """Print summary statistics for baseline comparison."""
+    """Print summary statistics for baseline comparison with variance-based quality parity.
+
+    Quality parity criterion: |Δ| <= 2σ (schedule within noise band of exact Gibbs).
+    """
     import pandas as pd
+    from collections import defaultdict
 
     if not results:
         print("No results to summarize.")
@@ -553,9 +682,9 @@ def print_summary(results: list[AnnealingRunResult]) -> None:
 
     df = pd.DataFrame([r.to_dict() for r in results])
 
-    print("\n" + "=" * 70)
-    print("BASELINE COMPARISON SUMMARY")
-    print("=" * 70)
+    print("\n" + "=" * 80)
+    print("BASELINE COMPARISON SUMMARY (Variance-Based Quality Parity)")
+    print("=" * 80)
 
     # Group by instance and schedule
     summary = (
@@ -569,31 +698,70 @@ def print_summary(results: list[AnnealingRunResult]) -> None:
         .reset_index()
     )
 
-    # Compute relative metrics vs exact baseline
+    # Compute exact baseline stats with per-particle variance
     exact_baseline = summary[summary["schedule_type"] == "exact"].copy()
-    exact_baseline = exact_baseline.rename(columns={
-        "mean_violations": "exact_violations",
-        "mean_checks": "exact_checks",
-    })
-    exact_baseline = exact_baseline[["instance_label", "beta_max", "exact_violations", "exact_checks"]]
+    exact_baseline = exact_baseline.rename(  # type: ignore[call-overload]
+        columns={
+            "mean_violations": "exact_violations",
+            "mean_checks": "exact_checks",
+        }
+    )
+
+    # Compute pooled std from exact per-particle data for each (instance, beta)
+    exact_pooled_values: dict[tuple[str, float], list[float]] = {}
+    for r in results:
+        if r.schedule_type == "exact":
+            key = (r.instance_label, r.beta_max)
+            if key not in exact_pooled_values:
+                exact_pooled_values[key] = []
+            if r.final_violations_per_particle is not None:
+                exact_pooled_values[key].extend(r.final_violations_per_particle)
+            else:
+                exact_pooled_values[key].append(r.final_violations)
+
+    # Convert collected values to pooled std
+    exact_pooled_std: dict[tuple[str, float], float] = {}
+    for key, values in exact_pooled_values.items():
+        if len(values) >= 2:
+            exact_pooled_std[key] = float(np.std(values, ddof=1))
+        else:
+            exact_pooled_std[key] = 0.0
+
+    # Add pooled std to exact baseline DataFrame
+    exact_baseline["exact_pooled_std"] = exact_baseline.apply(
+        lambda row: exact_pooled_std.get((row["instance_label"], row["beta_max"]), 0.0),
+        axis=1,
+    )
+    exact_baseline = exact_baseline[["instance_label", "beta_max", "exact_violations", "exact_checks", "exact_pooled_std"]]
 
     merged = summary.merge(exact_baseline, on=["instance_label", "beta_max"], how="left")
-    merged["violations_ratio"] = merged["mean_violations"] / merged["exact_violations"].clip(lower=0.5)
+
+    # Variance-based quality parity metrics
+    merged["quality_margin"] = merged["mean_violations"] - merged["exact_violations"]
+    merged["threshold"] = SIGMA_MULTIPLIER * merged["exact_pooled_std"]
+    merged["passes"] = merged["quality_margin"].abs() <= merged["threshold"]
     merged["check_savings"] = 1.0 - merged["mean_checks"] / merged["exact_checks"]
 
     print("\nPer-schedule summary (averaged over seeds):")
-    print("-" * 70)
+    print("-" * 80)
+    print(f"{'Schedule':<15s} {'Δ (margin)':>12s} {'±threshold':>12s} {'Savings':>10s} {'Pass%':>8s}")
+    print("-" * 80)
 
     for schedule in BASELINE_SCHEDULE_TYPES:
         sched_data = merged[merged["schedule_type"] == schedule]
         if sched_data.empty:
             continue
 
-        mean_vr = sched_data["violations_ratio"].mean()
+        mean_margin = sched_data["quality_margin"].mean()
+        mean_threshold = sched_data["threshold"].mean()
         mean_savings = sched_data["check_savings"].mean()
-        print(f"{schedule:15s}: VR={mean_vr:.3f}, Savings={mean_savings*100:.1f}%")
+        pass_rate = sched_data["passes"].mean() * 100
 
-    print("-" * 70)
+        margin_str = f"{mean_margin:+.3f}"
+        threshold_str = f"±{mean_threshold:.3f}"
+        print(f"{schedule:<15s} {margin_str:>12s} {threshold_str:>12s} {mean_savings*100:>9.1f}% {pass_rate:>7.0f}%")
+
+    print("-" * 80)
     print(f"Total runs: {len(results)}")
     print(f"Unique (instance, schedule, beta_max): {len(summary)}")
 
@@ -610,7 +778,7 @@ def main():
         epilog=__doc__,
     )
 
-    # Instance selection
+    # Instance selection (script-specific)
     parser.add_argument(
         "--instances",
         nargs="+",
@@ -618,89 +786,24 @@ def main():
         help=f"Instance keys to run (default: all). Available: {list(ANNEALING_INSTANCES.keys())}",
     )
 
-    # Schedule selection
+    # Schedule selection (script-specific)
+    # Escape % in schedule names (e.g., "const-5%") for argparse help formatting
+    schedules_str = str(BASELINE_SCHEDULE_TYPES).replace("%", "%%")
     parser.add_argument(
         "--schedules",
         nargs="+",
         default=BASELINE_SCHEDULE_TYPES,
-        help=f"Schedule types to compare (default: all). Available: {BASELINE_SCHEDULE_TYPES}",
+        help=f"Schedule types to compare (default: all). Available: {schedules_str}",
     )
 
-    # Beta and seeds
-    parser.add_argument(
-        "--beta-max",
-        nargs="+",
-        type=float,
-        default=DEFAULT_BETA_MAX_VALUES,
-        help=f"Beta_max values (default: {DEFAULT_BETA_MAX_VALUES})",
-    )
-    parser.add_argument(
-        "--seeds",
-        type=int,
-        default=DEFAULT_N_SEEDS,
-        help=f"Number of seeds per configuration (default: {DEFAULT_N_SEEDS})",
-    )
-
-    # Hardware
-    parser.add_argument(
-        "--device",
-        default="cpu",
-        choices=["cpu", "cuda", "mps"],
-        help="PyTorch device (default: cpu)",
-    )
-
-    # Experiment parameters
-    parser.add_argument(
-        "--n-sweeps",
-        type=int,
-        default=N_SWEEPS,
-        help=f"Number of Gibbs sweeps per run (default: {N_SWEEPS})",
-    )
-    parser.add_argument(
-        "--n-particles",
-        type=int,
-        default=N_PARTICLES,
-        help=f"Number of parallel chains (default: {N_PARTICLES})",
-    )
-
-    # Output
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=DEFAULT_OUTPUT_DIR,
-        help=f"Output directory (default: {DEFAULT_OUTPUT_DIR})",
-    )
-    parser.add_argument(
-        "--output-file",
-        default=DEFAULT_OUTPUT_FILE,
-        help=f"Output JSONL filename (default: {DEFAULT_OUTPUT_FILE})",
-    )
-
-    # Modes
-    parser.add_argument(
-        "--no-warmup",
-        action="store_true",
-        help="Skip JIT warmup",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print configuration without running experiments",
-    )
-    parser.add_argument(
-        "--summarize-only",
-        action="store_true",
-        help="Only summarize existing results (no new runs)",
-    )
-
-    # Parallelization
-    parser.add_argument(
-        "--n-workers",
-        type=int,
-        default=1,
-        metavar="N",
-        help="Number of parallel workers (default: 1 for sequential execution)",
-    )
+    # Shared arguments from cli_common
+    add_beta_max_args(parser, default_values=DEFAULT_BETA_MAX_VALUES)
+    add_seeds_arg(parser, default=DEFAULT_N_SEEDS)
+    add_device_args(parser)
+    add_execution_args(parser, default_sweeps=N_SWEEPS, default_particles=N_PARTICLES)
+    add_checkpoint_args(parser, default_interval=50)
+    add_output_args(parser, default_file=DEFAULT_OUTPUT_FILE, default_dir=DEFAULT_OUTPUT_DIR)
+    add_control_flags(parser)
 
     args = parser.parse_args()
 
@@ -719,10 +822,8 @@ def main():
     print(f"Total configurations: {total}")
     print(f"Output: {output_path}")
     print(f"Device: {args.device}")
-    if args.n_workers > 1:
-        print(f"Workers: {args.n_workers} (parallel)")
-    else:
-        print(f"Workers: 1 (sequential)")
+    workers_desc = f"{args.n_workers} (parallel)" if args.n_workers > 1 else "1 (sequential)"
+    print(f"Workers: {workers_desc}")
     print("=" * 60)
 
     if args.dry_run:
@@ -749,6 +850,7 @@ def main():
         n_sweeps=args.n_sweeps,
         n_particles=args.n_particles,
         n_workers=args.n_workers,
+        checkpoint_interval_sweeps=args.checkpoint_interval_sweeps,
     )
 
     print("\n" + "=" * 60)

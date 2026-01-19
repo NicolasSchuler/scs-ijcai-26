@@ -296,7 +296,7 @@ class TestBaselineJSONL:
             baselines_append_jsonl(result, path)
 
             completed = baselines_get_completed(path)
-            assert ("SAT-100", 10.0, 5, "const-10%") in completed
+            assert ("SAT-100", 10.0, 5, "const-10%", None) in completed
 
     def test_get_completed_runs_empty_file(self):
         """Should return empty set for non-existent file."""
@@ -360,7 +360,7 @@ class TestSensitivityJSONL:
             sensitivity_append_jsonl(result, path)
 
             completed = sensitivity_get_completed(path)
-            assert ("NQ-50", "f_min", 0.25, 10.0, 3) in completed
+            assert ("NQ-50", None, "f_min", 0.25, 10.0, 3) in completed
 
 
 class TestValidation:
@@ -428,15 +428,12 @@ class TestValidation:
 from final.evaluation.run_baselines import (
     _BaselineTask,
     _compute_deterministic_seed as baselines_compute_seed,
-    _append_jsonl_locked as baselines_append_locked,
 )
 from final.evaluation.run_sensitivity import (
     _SensitivityTask,
     _compute_deterministic_seed as sensitivity_compute_seed,
-    _append_jsonl_locked as sensitivity_append_locked,
 )
 import inspect
-from concurrent.futures import ThreadPoolExecutor
 
 
 class TestBaselineDeterministicSeeding:
@@ -460,10 +457,11 @@ class TestBaselineDeterministicSeeding:
         seed2 = baselines_compute_seed(5, 10.0)
         assert seed1 != seed2
 
-    def test_counter_based_formula(self):
-        """Seeding formula should be seed * 10000 + int(beta_max * 100)."""
-        assert baselines_compute_seed(3, 7.5) == 3 * 10000 + int(7.5 * 100)
-        assert baselines_compute_seed(0, 1.0) == 0 * 10000 + int(1.0 * 100)
+    def test_close_beta_max_do_not_collide(self):
+        """Densely spaced beta_max values should not collide."""
+        seed1 = baselines_compute_seed(3, 2.0)
+        seed2 = baselines_compute_seed(3, 2.009)
+        assert seed1 != seed2
 
     def test_seed_in_valid_range(self):
         """Run seeds should be positive integers."""
@@ -483,9 +481,11 @@ class TestSensitivityDeterministicSeeding:
         seed2 = sensitivity_compute_seed(5, 10.0)
         assert seed1 == seed2
 
-    def test_counter_based_formula(self):
-        """Seeding formula should be seed * 10000 + int(beta_max * 100)."""
-        assert sensitivity_compute_seed(3, 7.5) == 3 * 10000 + int(7.5 * 100)
+    def test_close_beta_max_do_not_collide(self):
+        """Densely spaced beta_max values should not collide."""
+        seed1 = sensitivity_compute_seed(3, 2.0)
+        seed2 = sensitivity_compute_seed(3, 2.009)
+        assert seed1 != seed2
 
 
 class TestBaselineTaskDataclass:
@@ -494,6 +494,7 @@ class TestBaselineTaskDataclass:
     def test_task_is_hashable(self):
         """Frozen task should be hashable for use in sets/dicts."""
         task = _BaselineTask(
+            task_id=0,
             instance_label="GC-100",
             domain="gc",
             n=100,
@@ -511,6 +512,7 @@ class TestBaselineTaskDataclass:
     def test_task_is_immutable(self):
         """Frozen task should reject attribute modification."""
         task = _BaselineTask(
+            task_id=0,
             instance_label="GC-100",
             domain="gc",
             n=100,
@@ -522,7 +524,7 @@ class TestBaselineTaskDataclass:
             tau=0.33,
         )
         with pytest.raises(Exception):  # FrozenInstanceError
-            task.seed = 1
+            task.seed = 1  # type: ignore[misc]  # Intentional mutation test
 
 
 class TestSensitivityTaskDataclass:
@@ -531,6 +533,7 @@ class TestSensitivityTaskDataclass:
     def test_task_is_hashable(self):
         """Frozen task should be hashable for use in sets/dicts."""
         task = _SensitivityTask(
+            task_id=0,
             instance_label="GC-100",
             domain="gc",
             n=100,
@@ -548,6 +551,7 @@ class TestSensitivityTaskDataclass:
     def test_task_is_immutable(self):
         """Frozen task should reject attribute modification."""
         task = _SensitivityTask(
+            task_id=0,
             instance_label="GC-100",
             domain="gc",
             n=100,
@@ -560,169 +564,7 @@ class TestSensitivityTaskDataclass:
             tau=0.33,
         )
         with pytest.raises(Exception):  # FrozenInstanceError
-            task.param_value = 0.06
-
-
-class TestBaselineFileLocking:
-    """Tests for baseline runner file locking."""
-
-    def test_single_write_succeeds(self, tmp_path):
-        """Single write should succeed."""
-        path = tmp_path / "test.jsonl"
-        result = AnnealingRunResult(
-            instance_label="GC-100",
-            domain="gc",
-            n=100,
-            beta_max=5.0,
-            seed=0,
-            schedule_type="scs",
-            final_violations=2.0,
-            total_constraint_checks=1000000,
-            time_sec=10.0,
-            time_constraint_checks_sec=8.0,
-            tau=0.33,
-            t_switch=0.72,
-        )
-        baselines_append_locked(result, path)
-        assert path.exists()
-        with open(path) as f:
-            lines = f.readlines()
-        assert len(lines) == 1
-
-    def test_multiple_sequential_writes(self, tmp_path):
-        """Multiple sequential writes should all succeed."""
-        path = tmp_path / "test.jsonl"
-        for i in range(5):
-            result = AnnealingRunResult(
-                instance_label="GC-100",
-                domain="gc",
-                n=100,
-                beta_max=5.0,
-                seed=i,
-                schedule_type="scs",
-                final_violations=2.0,
-                total_constraint_checks=1000000,
-                time_sec=10.0,
-                time_constraint_checks_sec=8.0,
-                tau=0.33,
-                t_switch=0.72,
-            )
-            baselines_append_locked(result, path)
-
-        with open(path) as f:
-            lines = f.readlines()
-        assert len(lines) == 5
-
-    def test_concurrent_writes_with_threads(self, tmp_path):
-        """Concurrent writes from threads should not corrupt file."""
-        path = tmp_path / "test.jsonl"
-        n_writes = 20
-
-        def write_result(seed: int):
-            result = AnnealingRunResult(
-                instance_label="GC-100",
-                domain="gc",
-                n=100,
-                beta_max=5.0,
-                seed=seed,
-                schedule_type="scs",
-                final_violations=2.0,
-                total_constraint_checks=1000000,
-                time_sec=10.0,
-                time_constraint_checks_sec=8.0,
-                tau=0.33,
-                t_switch=0.72,
-            )
-            baselines_append_locked(result, path)
-
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            list(executor.map(write_result, range(n_writes)))
-
-        # Verify all writes succeeded and file is valid JSON
-        with open(path) as f:
-            lines = f.readlines()
-        assert len(lines) == n_writes
-
-        # Each line should be valid JSON
-        for line in lines:
-            json.loads(line)
-
-    def test_creates_parent_directories(self, tmp_path):
-        """Should create parent directories if they don't exist."""
-        path = tmp_path / "nested" / "dirs" / "test.jsonl"
-        result = AnnealingRunResult(
-            instance_label="GC-100",
-            domain="gc",
-            n=100,
-            beta_max=5.0,
-            seed=0,
-            schedule_type="scs",
-            final_violations=2.0,
-            total_constraint_checks=1000000,
-            time_sec=10.0,
-            time_constraint_checks_sec=8.0,
-            tau=0.33,
-            t_switch=0.72,
-        )
-        baselines_append_locked(result, path)
-        assert path.exists()
-
-
-class TestSensitivityFileLocking:
-    """Tests for sensitivity runner file locking."""
-
-    def test_single_write_succeeds(self, tmp_path):
-        """Single write should succeed."""
-        path = tmp_path / "test.jsonl"
-        result = SensitivityRunResult(
-            instance_label="GC-100",
-            domain="gc",
-            n=100,
-            beta_max=5.0,
-            seed=0,
-            schedule_type="scs",
-            final_violations=2.0,
-            total_constraint_checks=1000000,
-            time_sec=10.0,
-            time_constraint_checks_sec=8.0,
-            tau=0.33,
-            t_switch=0.72,
-            param_name="B",
-            param_value=0.045,
-        )
-        sensitivity_append_locked(result, path)
-        assert path.exists()
-
-    def test_concurrent_writes_with_threads(self, tmp_path):
-        """Concurrent writes from threads should not corrupt file."""
-        path = tmp_path / "test.jsonl"
-        n_writes = 20
-
-        def write_result(seed: int):
-            result = SensitivityRunResult(
-                instance_label="GC-100",
-                domain="gc",
-                n=100,
-                beta_max=5.0,
-                seed=seed,
-                schedule_type="scs",
-                final_violations=2.0,
-                total_constraint_checks=1000000,
-                time_sec=10.0,
-                time_constraint_checks_sec=8.0,
-                tau=0.33,
-                t_switch=0.72,
-                param_name="B",
-                param_value=0.045,
-            )
-            sensitivity_append_locked(result, path)
-
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            list(executor.map(write_result, range(n_writes)))
-
-        with open(path) as f:
-            lines = f.readlines()
-        assert len(lines) == n_writes
+            task.param_value = 0.06  # type: ignore[misc]  # Intentional mutation test
 
 
 class TestBaselineAPICompatibility:

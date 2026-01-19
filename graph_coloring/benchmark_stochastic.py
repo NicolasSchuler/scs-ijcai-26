@@ -159,6 +159,7 @@ def vertex_constrained_gibbs_step(
     return new_coloring
 
 
+@torch.inference_mode()
 def gibbs_sample(
     model: DirectGraphColoringModel,
     graph: GraphInstance,

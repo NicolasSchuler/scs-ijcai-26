@@ -9,18 +9,26 @@ preservation under weighted contractivity.
 """
 from __future__ import annotations
 
-import fcntl
+import hashlib
 import io
+import itertools
 import json
 import multiprocessing as mp
 import time
+import traceback
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from math import inf
 from pathlib import Path
 from typing import Any
+
+from .parallel_io import (
+    append_to_task_file,
+    make_run_id,
+    merge_task_files,
+)
 
 import numpy as np
 import torch
@@ -46,16 +54,18 @@ from shared.theory_metrics import compute_dobrushin_proxy
 # =============================================================================
 
 DEFAULT_LAMBDA_CANDIDATES: tuple[float, ...] = (0.3, 0.5, 0.7, 0.85, 0.95)
-_CERT_NUMERIC_TOL: float = 1e-12
+# Tolerance for contractivity check. Must be appropriate for float32 precision (~7 digits).
+# Using 1e-6 ensures reliable detection of contractivity near the boundary.
+_CERT_NUMERIC_TOL: float = 1e-6
 
 
 @dataclass(frozen=True)
 class LocalBoundIngredients:
     """Ingredients for the paper's local marginal bound (Theorem 'Local')."""
 
-    lambda_value: float
-    correlation_volume: float  # V(S,λ)
-    weighted_dobrushin_norm: float  # ||M||_w upper bound
+    lambda_value: float | None
+    correlation_volume: float | None  # V(S,λ)
+    weighted_dobrushin_norm: float | None  # ||M||_w upper bound
     local_bound_prefactor: float | None  # 2 V(S,λ) / (1 - ||M||_w), if ||M||_w < 1
 
 
@@ -121,6 +131,7 @@ class _SMWorkerInput:
     # Instance diagnostics
     delta_max: int
     alpha_bar: float
+    task_id: int  # Per-task ID for temp file naming
 
 
 @dataclass
@@ -151,6 +162,7 @@ def _serialize_subset_graph_pre(pre: _SubsetGraphPrecompute) -> bytes:
             "edge_idx_diff_neg1": pre.edge_idx_diff_neg1,
         },
         buffer,
+        _use_new_zipfile_serialization=True,
     )
     return buffer.getvalue()
 
@@ -181,6 +193,12 @@ def _subset_key(subset: SubsetSpec) -> str:
     return f"{subset.subset_type}:{subset.subset_id}"
 
 
+def _compute_subset_run_seed(inst_label: str, seed_idx: int, beta: float) -> int:
+    """Collision-resistant deterministic seed for subset-marginal runs."""
+    key = f"subset_marginal|inst={inst_label}|seed_idx={seed_idx}|beta_hex={float(beta).hex()}"
+    return int(hashlib.sha256(key.encode()).hexdigest()[:8], 16)
+
+
 def _sm_worker(worker_input: _SMWorkerInput) -> _SMWorkerOutput:
     """Worker function: runs all experiments for one (instance, beta, seed).
 
@@ -197,6 +215,12 @@ def _sm_worker(worker_input: _SMWorkerInput) -> _SMWorkerOutput:
 
     from final.domains import create_model_and_state
     from final.evaluation.subset_marginal_config import SubsetMarginalRunResult
+
+    try:
+        torch.set_num_threads(2)
+        torch.set_num_interop_threads(2)
+    except Exception:
+        pass
 
     results: list[SubsetMarginalRunResult] = []
     errors: list[str] = []
@@ -256,7 +280,7 @@ def _sm_worker(worker_input: _SMWorkerInput) -> _SMWorkerOutput:
             )
 
         # Set seeds for exact chain
-        run_seed = worker_input.seed_idx * 10000 + int(worker_input.beta * 100)
+        run_seed = _compute_subset_run_seed(worker_input.inst_label, worker_input.seed_idx, worker_input.beta)
         torch.manual_seed(run_seed)
         np.random.seed(run_seed)
 
@@ -388,21 +412,20 @@ def _sm_worker(worker_input: _SMWorkerInput) -> _SMWorkerOutput:
     )
 
 
-def _append_results_locked(
-    results: list[SubsetMarginalRunResult], path: Path
-) -> None:
-    """Append multiple results with file locking for multi-process safety."""
-    if not results:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try:
-            for result in results:
-                f.write(json.dumps(result.to_dict()) + "\n")
-            f.flush()
-        finally:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+def _sm_worker_safe(
+    worker_input: _SMWorkerInput,
+    output_path: Path,
+    run_id: str,
+) -> tuple[_SMWorkerInput, _SMWorkerOutput | None, str | None]:
+    """Safe wrapper for executor.map() so one failure doesn't abort the whole run."""
+    try:
+        output = _sm_worker(worker_input)
+        # Write each result to task's temp file
+        for result in output.results:
+            append_to_task_file(result, output_path, worker_input.task_id, run_id=run_id)
+        return worker_input, output, None
+    except Exception:
+        return worker_input, None, traceback.format_exc()
 
 
 def _build_directed_edges_from_B(
@@ -1019,7 +1042,7 @@ def run_subset_marginal_experiments(
     # This avoids ~150ms overhead per (instance, beta) combination
     executor = None
     if n_workers > 1:
-        mp_context = mp.get_context("fork")
+        mp_context = mp.get_context("spawn")
         executor = ProcessPoolExecutor(max_workers=n_workers, mp_context=mp_context)
 
     try:
@@ -1140,6 +1163,7 @@ def run_subset_marginal_experiments(
                 # Convert params to regular dict (mappingproxy objects aren't picklable)
                 inst_params_dict = dict(inst.params)
                 worker_inputs: list[_SMWorkerInput] = []
+                task_id = 0
                 for seed_idx in range(n_seeds):
                     worker_inputs.append(
                         _SMWorkerInput(
@@ -1161,29 +1185,40 @@ def run_subset_marginal_experiments(
                             completed_configs=completed_configs,
                             delta_max=delta_max,
                             alpha_bar=alpha_bar,
+                            task_id=task_id,
                         )
                     )
+                    task_id += 1
 
                 # Execute workers (parallel or sequential)
                 if executor is not None and worker_inputs:
                     # Parallel execution using hoisted executor
-                    # NOTE: Results are written as they complete for crash-safety (partial
-                    # results preserved on interrupt). File order may differ from sequential
-                    # mode, but values are deterministic. Analysis code should sort by
+                    # NOTE: Results are written to per-task temp files as they complete.
+                    # On normal completion (or KeyboardInterrupt), temp files are merged
+                    # into the final JSONL. File order may differ from sequential mode,
+                    # but values are deterministic. Analysis code should sort by
                     # (k_fraction, seed, subset_type, subset_id) columns if order matters.
                     log(f"    Dispatching {len(worker_inputs)} seeds to {n_workers} workers...")
-                    futures = {
-                        executor.submit(_sm_worker, worker_input): worker_input
-                        for worker_input in worker_inputs
-                    }
+                    n_tasks_for_beta = len(worker_inputs)
+                    run_id = make_run_id()
+                    chunksize = 1
                     workers_done = 0
-                    for future in as_completed(futures):
-                        worker_input = futures[future]
-                        workers_done += 1
-                        try:
-                            output = future.result()
-                            # Write results with file locking
-                            _append_results_locked(output.results, output_path)
+                    try:
+                        for worker_input, output, err in executor.map(
+                            _sm_worker_safe,
+                            worker_inputs,
+                            itertools.repeat(output_path),
+                            itertools.repeat(run_id),
+                            chunksize=chunksize,
+                        ):
+                            workers_done += 1
+                            if err is not None or output is None:
+                                log(
+                                    f"    ERROR: Worker for seed={worker_input.seed_idx} failed: {err}"
+                                )
+                                continue
+
+                            # Results already written to temp files by worker
                             results.extend(output.results)
                             completed_chains += output.n_chains_run
                             if output.results:
@@ -1195,20 +1230,40 @@ def run_subset_marginal_experiments(
                             skipped_chains += skipped_in_worker
 
                             # Log errors if any
-                            for err in output.errors:
-                                log(f"      ERROR: {err}")
+                            for err_msg in output.errors:
+                                log(f"      ERROR: {err_msg}")
 
                             # Progress update with percentage
                             elapsed = time.perf_counter() - t_start
-                            pct = 100 * completed_chains / total_chain_configs if total_chain_configs > 0 else 0
-                            status = "skipped" if not output.results else f"{len(output.results)} new"
+                            pct = (
+                                100 * completed_chains / total_chain_configs
+                                if total_chain_configs > 0
+                                else 0
+                            )
+                            status = (
+                                "skipped"
+                                if not output.results
+                                else f"{len(output.results)} new"
+                            )
                             log(
                                 f"    [{completed_chains:4d}/{total_chain_configs}] ({pct:5.1f}%) "
                                 f"seed={output.seed_idx}: {status} | "
                                 f"Elapsed: {_format_time(elapsed)}"
                             )
-                        except Exception as e:
-                            log(f"    ERROR: Worker for seed={worker_input.seed_idx} failed: {e}")
+                    except KeyboardInterrupt:
+                        executor.shutdown(wait=False, cancel_futures=True)
+                        executor.shutdown(wait=True)
+                        lines_merged = merge_task_files(
+                            output_path, n_tasks=n_tasks_for_beta, run_id=run_id
+                        )
+                        log(f"  Merged {lines_merged} results from temp files (interrupt)")
+                        raise
+                    else:
+                        # Merge temp files into final output
+                        lines_merged = merge_task_files(
+                            output_path, n_tasks=n_tasks_for_beta, run_id=run_id
+                        )
+                        log(f"  Merged {lines_merged} results from temp files")
                 else:
                     # Sequential execution (original behavior)
                     # First check if ALL seeds for this beta are done (fast path)
@@ -1257,7 +1312,7 @@ def run_subset_marginal_experiments(
                             skipped_chains += len(k_fractions)
                             continue
 
-                        run_seed = seed_idx * 10000 + int(beta * 100)
+                        run_seed = _compute_subset_run_seed(inst.label, seed_idx, beta)
                         torch.manual_seed(run_seed)
                         np.random.seed(run_seed)
 

@@ -1,7 +1,7 @@
 """
 IJCAI-26 SCS Final Experiment Infrastructure.
 
-Clean, reproducible test harness with Phase 2L validated parameters.
+Clean, reproducible test harness with validated bang-bang schedule parameters.
 Tau values are computed from problem structure, not hardcoded.
 
 Usage:
@@ -46,7 +46,6 @@ from .constants import (
     # Performance
     USE_TORCH_COMPILE,
     PENALTY_STRENGTH,
-    QUALITY_THRESHOLD,
 )
 
 # Schedule
@@ -101,7 +100,6 @@ __all__ = [
     "INSTANCE_SEED",
     "USE_TORCH_COMPILE",
     "PENALTY_STRENGTH",
-    "QUALITY_THRESHOLD",
     # Schedule
     "ScheduleParams",
     "create_schedule_fn",

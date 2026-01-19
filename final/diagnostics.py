@@ -629,7 +629,7 @@ def _find_critical_beta(B: torch.Tensor) -> float | None:
     # Find root using Brent's method
     try:
         beta_star = brentq(f, 0.001, 100.0, xtol=1e-6)
-        return float(beta_star)
+        return float(beta_star)  # type: ignore[arg-type]  # scipy stubs issue
     except ValueError:
         return None
 

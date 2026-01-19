@@ -30,16 +30,23 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import fcntl
+import hashlib
+import itertools
 import json
 import multiprocessing as mp
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass, field
-from datetime import datetime
+import traceback
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
+
+from .parallel_io import (
+    append_to_task_file,
+    make_run_id,
+    merge_task_files,
+)
 
 import numpy as np
 import torch
@@ -64,6 +71,15 @@ from .annealing_config import (
     DEFAULT_N_SEEDS,
     InstanceConfig,
     SensitivityRunResult,
+)
+from .cli_common import (
+    add_beta_max_args,
+    add_checkpoint_args,
+    add_control_flags,
+    add_device_args,
+    add_execution_args,
+    add_output_args,
+    add_seeds_arg,
 )
 
 
@@ -91,37 +107,14 @@ class _SensitivityTask:
     param_name: str  # "B" or "f_min"
     param_value: float
     tau: float
+    task_id: int  # Per-task ID for temp file naming
+    instance_seed: int | None = None  # Instance generation seed (E5 multi-instance)
 
 
 def _compute_deterministic_seed(seed: int, beta_max: float) -> int:
-    """Compute reproducible seed from task identity.
-
-    Uses counter-based seeding for backwards compatibility with eps_loc_runner:
-    seed = seed * 10000 + int(beta_max * 100)
-
-    This ensures the same (seed, beta_max) always produces the same random seed,
-    regardless of parallelization order.
-    """
-    return seed * 10000 + int(beta_max * 100)
-
-
-def _append_jsonl_locked(result: SensitivityRunResult, path: Path) -> None:
-    """Append result to JSONL file with file locking for multi-process safety.
-
-    Uses POSIX fcntl.flock for exclusive locking. This ensures concurrent workers
-    can safely append to the same output file without corruption.
-
-    Note: fcntl.flock is POSIX-only (Linux, macOS). Windows requires alternative
-    locking mechanisms.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try:
-            f.write(json.dumps(result.to_dict()) + "\n")
-            f.flush()
-        finally:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    """Compute a collision-resistant deterministic seed from task identity."""
+    key = f"sensitivity|seed={seed}|beta_max_hex={float(beta_max).hex()}"
+    return int(hashlib.sha256(key.encode()).hexdigest()[:8], 16)
 
 
 def _sensitivity_worker(
@@ -129,6 +122,7 @@ def _sensitivity_worker(
     n_sweeps: int,
     n_particles: int,
     device: str,
+    checkpoint_interval_sweeps: int = 50,
 ) -> SensitivityRunResult:
     """Worker function for parallel sensitivity analysis execution.
 
@@ -138,6 +132,12 @@ def _sensitivity_worker(
     3. Runs test via run_single_test (creates fresh model instance)
     4. Returns result
     """
+    try:
+        torch.set_num_threads(2)
+        torch.set_num_interop_threads(2)
+    except Exception:
+        pass
+
     # Deterministic seeding for reproducibility
     torch.manual_seed(task.run_seed)
     np.random.seed(task.run_seed)
@@ -153,7 +153,7 @@ def _sensitivity_worker(
         )
 
     # Run the actual test
-    violations, checks, time_sec, time_constraint_sec = run_single_test(
+    result = run_single_test(
         domain=task.domain,
         n=task.n,
         tau=task.tau,
@@ -161,27 +161,58 @@ def _sensitivity_worker(
         schedule_fn=schedule_fn,
         n_sweeps=n_sweeps,
         n_particles=n_particles,
+        checkpoint_interval_sweeps=checkpoint_interval_sweeps,
         device=device,
         seed=task.seed,
+        instance_seed=task.instance_seed,
         **dict(task.inst_params),
     )
 
+    # Convert CheckpointRecord objects to dicts for JSON serialization
+    checkpoints_dicts = None
+    if result.checkpoints is not None:
+        checkpoints_dicts = [asdict(cp) for cp in result.checkpoints]
+
     return SensitivityRunResult(
         instance_label=task.instance_label,
+        instance_seed=task.instance_seed,
         domain=task.domain,
         n=task.n,
         beta_max=task.beta_max,
         seed=task.seed,
         schedule_type="scs",
-        final_violations=violations,
-        total_constraint_checks=checks,
-        time_sec=time_sec,
-        time_constraint_checks_sec=time_constraint_sec,
+        final_violations=result.final_violations_mean,
+        total_constraint_checks=result.total_constraint_checks,
+        time_sec=result.time_sec,
+        time_constraint_checks_sec=result.time_constraint_sec,
         tau=task.tau,
         t_switch=t_switch,
         param_name=task.param_name,
         param_value=task.param_value,
+        final_violations_std=result.final_violations_std,
+        final_violations_per_particle=result.final_violations_per_particle,
+        checkpoints=checkpoints_dicts,
     )
+
+
+def _sensitivity_worker_safe(
+    task: _SensitivityTask,
+    n_sweeps: int,
+    n_particles: int,
+    device: str,
+    output_path: Path,
+    run_id: str,
+    checkpoint_interval_sweeps: int = 50,
+) -> tuple[_SensitivityTask, SensitivityRunResult | None, str | None]:
+    """Safe wrapper for executor.map() so one failure doesn't abort the whole run."""
+    try:
+        result = _sensitivity_worker(
+            task, n_sweeps, n_particles, device, checkpoint_interval_sweeps
+        )
+        append_to_task_file(result, output_path, task.task_id, run_id=run_id)
+        return task, result, None
+    except Exception:
+        return task, None, traceback.format_exc()
 
 
 # =============================================================================
@@ -258,6 +289,7 @@ def run_sensitivity_analysis(
     n_particles: int = N_PARTICLES,
     progress_callback: Callable[[str], None] | None = None,
     n_workers: int = 1,
+    checkpoint_interval_sweeps: int = 50,
 ) -> list[SensitivityRunResult]:
     """
     Run sensitivity analysis for a single parameter.
@@ -275,6 +307,8 @@ def run_sensitivity_analysis(
         n_particles: Number of parallel chains
         progress_callback: Optional callback for progress messages
         n_workers: Number of parallel workers (default: 1 for sequential)
+        checkpoint_interval_sweeps: Sweeps between checkpoint records for
+            compute-aware metrics (TTT, TTS, AUC).
 
     Returns:
         List of all run results.
@@ -290,7 +324,17 @@ def run_sensitivity_analysis(
             f"Available: {list(ANNEALING_INSTANCES.keys())}"
         )
 
-    configs = [ANNEALING_INSTANCES[k] for k in instances]
+    configs = [
+        InstanceConfig(
+            domain=ANNEALING_INSTANCES[k].domain,
+            n=ANNEALING_INSTANCES[k].n,
+            label=ANNEALING_INSTANCES[k].label,
+            key=k,
+            params=ANNEALING_INSTANCES[k].params,
+            instance_seed=ANNEALING_INSTANCES[k].instance_seed,
+        )
+        for k in instances
+    ]
 
     return run_sensitivity_with_configs(
         configs=configs,
@@ -305,6 +349,7 @@ def run_sensitivity_analysis(
         n_particles=n_particles,
         progress_callback=progress_callback,
         n_workers=n_workers,
+        checkpoint_interval_sweeps=checkpoint_interval_sweeps,
     )
 
 
@@ -321,6 +366,7 @@ def run_sensitivity_with_configs(
     n_particles: int = N_PARTICLES,
     progress_callback: Callable[[str], None] | None = None,
     n_workers: int = 1,
+    checkpoint_interval_sweeps: int = 50,
 ) -> list[SensitivityRunResult]:
     """
     Run sensitivity analysis with explicit InstanceConfig objects.
@@ -364,8 +410,8 @@ def run_sensitivity_with_configs(
     log(f"  Parameter: {param_name} -> {param_values}")
     log(f"  Beta_max values: {beta_max_values}")
     log(f"  Seeds: {n_seeds}")
-    if n_workers > 1:
-        log(f"  Parallel workers: {n_workers}")
+    workers_desc = f"{n_workers} (parallel)" if n_workers > 1 else "1 (sequential)"
+    log(f"  Workers: {workers_desc}")
 
     # Warmup
     if warmup:
@@ -380,20 +426,33 @@ def run_sensitivity_with_configs(
     # Create executor once outside loops (hoisted) to avoid ~150ms overhead per iteration
     executor = None
     if n_workers > 1:
-        mp_context = mp.get_context("fork")
+        mp_context = mp.get_context("spawn")
         executor = ProcessPoolExecutor(max_workers=n_workers, mp_context=mp_context)
 
     try:
         for inst in configs:
-            tau = get_tau(inst.domain, inst.n, **inst.params)
+            tau = get_tau(
+                inst.domain,
+                inst.n,
+                instance_seed=inst.instance_seed,
+                **inst.params,
+            )
             log(f"\n=== {inst.label} (tau={tau:.3f}) ===")
 
             # Build task list for this instance
             tasks: list[_SensitivityTask] = []
+            task_id = 0
             for param_val in param_values:
                 for beta_max in beta_max_values:
                     for seed in range(n_seeds):
-                        key = (inst.label, param_name, param_val, beta_max, seed)
+                        key = (
+                            inst.label,
+                            inst.instance_seed,
+                            param_name,
+                            param_val,
+                            beta_max,
+                            seed,
+                        )
                         if key in completed:
                             run_idx += 1
                             continue
@@ -410,8 +469,11 @@ def run_sensitivity_with_configs(
                             param_name=param_name,
                             param_value=param_val,
                             tau=tau,
+                            instance_seed=inst.instance_seed,
+                            task_id=task_id,
                         )
                         tasks.append(task)
+                        task_id += 1
 
             if not tasks:
                 log(f"  All runs for {inst.label} already complete, skipping.")
@@ -421,27 +483,53 @@ def run_sensitivity_with_configs(
 
             if executor is not None:
                 # Parallel execution
-                futures = {
-                    executor.submit(
-                        _sensitivity_worker, task, n_sweeps, n_particles, device
-                    ): task
-                    for task in tasks
-                }
-                for future in as_completed(futures):
-                    task = futures[future]
-                    result = future.result()
-                    _append_jsonl_locked(result, output_path)
-                    results.append(result)
-                    run_idx += 1
-                    _print_progress(
-                        run_idx,
-                        total_runs,
-                        task.instance_label,
-                        task.beta_max,
-                        task.param_name,
-                        task.param_value,
-                        t_start,
+                n_tasks_for_instance = len(tasks)
+                run_id = make_run_id()
+                chunksize = 4
+                try:
+                    for task, result, err in executor.map(
+                        _sensitivity_worker_safe,
+                        tasks,
+                        itertools.repeat(n_sweeps),
+                        itertools.repeat(n_particles),
+                        itertools.repeat(device),
+                        itertools.repeat(output_path),
+                        itertools.repeat(run_id),
+                        itertools.repeat(checkpoint_interval_sweeps),
+                        chunksize=chunksize,
+                    ):
+                        if err is None and result is not None:
+                            results.append(result)
+                            run_idx += 1
+                            _print_progress(
+                                run_idx,
+                                total_runs,
+                                task.instance_label,
+                                task.beta_max,
+                                task.param_name,
+                                task.param_value,
+                                t_start,
+                            )
+                        else:
+                            log(
+                                f"ERROR: {task.instance_label} {task.param_name}={task.param_value} "
+                                f"beta={task.beta_max} seed={task.seed}: {err}"
+                            )
+                            run_idx += 1
+                except KeyboardInterrupt:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    executor.shutdown(wait=True)
+                    lines_merged = merge_task_files(
+                        output_path, n_tasks=n_tasks_for_instance, run_id=run_id
                     )
+                    log(f"  Merged {lines_merged} results from temp files (interrupt)")
+                    raise
+                else:
+                    # Merge temp files into final output
+                    lines_merged = merge_task_files(
+                        output_path, n_tasks=n_tasks_for_instance, run_id=run_id
+                    )
+                    log(f"  Merged {lines_merged} results from temp files")
             else:
                 # Sequential execution (original behavior)
                 for task in tasks:
@@ -455,6 +543,7 @@ def run_sensitivity_with_configs(
                         device=device,
                         n_sweeps=n_sweeps,
                         n_particles=n_particles,
+                        checkpoint_interval_sweeps=checkpoint_interval_sweeps,
                     )
                     _append_jsonl(result, output_path)
                     results.append(result)
@@ -475,7 +564,7 @@ def run_sensitivity_with_configs(
             executor.shutdown(wait=False, cancel_futures=True)
         raise
     finally:
-        if executor:
+        if executor is not None:
             executor.shutdown(wait=True)
 
     return results
@@ -491,6 +580,7 @@ def _run_single(
     device: str,
     n_sweeps: int = N_SWEEPS,
     n_particles: int = N_PARTICLES,
+    checkpoint_interval_sweeps: int = 50,
 ) -> SensitivityRunResult:
     """Run single sensitivity test."""
     # Create schedule with varied parameter
@@ -503,7 +593,7 @@ def _run_single(
             tau=tau, beta_max=beta_max, floor_override=param_value
         )
 
-    violations, checks, time_sec, time_constraint_sec = run_single_test(
+    result = run_single_test(
         domain=inst.domain,
         n=inst.n,
         tau=tau,
@@ -511,26 +601,37 @@ def _run_single(
         schedule_fn=schedule_fn,
         n_sweeps=n_sweeps,
         n_particles=n_particles,
+        checkpoint_interval_sweeps=checkpoint_interval_sweeps,
         device=device,
         seed=seed,
+        instance_seed=inst.instance_seed,
         **inst.params,
     )
 
+    # Convert CheckpointRecord objects to dicts for JSON serialization
+    checkpoints_dicts = None
+    if result.checkpoints is not None:
+        checkpoints_dicts = [asdict(cp) for cp in result.checkpoints]
+
     return SensitivityRunResult(
         instance_label=inst.label,
+        instance_seed=inst.instance_seed,
         domain=inst.domain,
         n=inst.n,
         beta_max=beta_max,
         seed=seed,
         schedule_type="scs",
-        final_violations=violations,
-        total_constraint_checks=checks,
-        time_sec=time_sec,
-        time_constraint_checks_sec=time_constraint_sec,
+        final_violations=result.final_violations_mean,
+        total_constraint_checks=result.total_constraint_checks,
+        time_sec=result.time_sec,
+        time_constraint_checks_sec=result.time_constraint_sec,
         tau=tau,
         t_switch=t_switch,
         param_name=param_name,
         param_value=param_value,
+        final_violations_std=result.final_violations_std,
+        final_violations_per_particle=result.final_violations_per_particle,
+        checkpoints=checkpoints_dicts,
     )
 
 
@@ -552,6 +653,7 @@ def _get_completed_runs(path: Path) -> set[tuple]:
                 d = json.loads(line)
                 completed.add((
                     d["instance_label"],
+                    d.get("instance_seed"),
                     d["param_name"],
                     d["param_value"],
                     d["beta_max"],
@@ -585,7 +687,12 @@ def _print_progress(
 def _run_warmup(configs: list[InstanceConfig], device: str, n_particles: int) -> None:
     """Run warmup to trigger JIT compilation."""
     for inst in configs:
-        tau = get_tau(inst.domain, inst.n, **inst.params)
+        tau = get_tau(
+            inst.domain,
+            inst.n,
+            instance_seed=inst.instance_seed,
+            **inst.params,
+        )
         schedule_fn, _ = create_sensitivity_schedule_fn(tau, 10.0)
 
         _ = run_single_test(
@@ -598,6 +705,7 @@ def _run_warmup(configs: list[InstanceConfig], device: str, n_particles: int) ->
             n_particles=min(4, n_particles),
             device=device,
             seed=0,
+            instance_seed=inst.instance_seed,
             **inst.params,
         )
 
@@ -673,7 +781,7 @@ def main():
         epilog=__doc__,
     )
 
-    # Parameter selection
+    # Parameter selection (script-specific)
     parser.add_argument(
         "--param",
         choices=["B", "f_min", "both"],
@@ -688,7 +796,7 @@ def main():
         help="Custom parameter values (only used with --param B or --param f_min)",
     )
 
-    # Instance selection
+    # Instance selection (script-specific)
     parser.add_argument(
         "--instances",
         nargs="+",
@@ -696,78 +804,14 @@ def main():
         help=f"Instance keys (default: all). Available: {list(ANNEALING_INSTANCES.keys())}",
     )
 
-    # Beta and seeds
-    parser.add_argument(
-        "--beta-max",
-        nargs="+",
-        type=float,
-        default=DEFAULT_BETA_MAX_VALUES,
-        help=f"Beta_max values (default: {DEFAULT_BETA_MAX_VALUES})",
-    )
-    parser.add_argument(
-        "--seeds",
-        type=int,
-        default=DEFAULT_N_SEEDS,
-        help=f"Seeds per configuration (default: {DEFAULT_N_SEEDS})",
-    )
-
-    # Hardware
-    parser.add_argument(
-        "--device",
-        default="cpu",
-        choices=["cpu", "cuda", "mps"],
-        help="PyTorch device (default: cpu)",
-    )
-
-    # Experiment parameters
-    parser.add_argument(
-        "--n-sweeps",
-        type=int,
-        default=N_SWEEPS,
-        help=f"Gibbs sweeps per run (default: {N_SWEEPS})",
-    )
-    parser.add_argument(
-        "--n-particles",
-        type=int,
-        default=N_PARTICLES,
-        help=f"Parallel chains (default: {N_PARTICLES})",
-    )
-    parser.add_argument(
-        "--n-workers",
-        type=int,
-        default=1,
-        help="Number of parallel workers (default: 1 for sequential)",
-    )
-
-    # Output
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=DEFAULT_OUTPUT_DIR,
-        help=f"Output directory (default: {DEFAULT_OUTPUT_DIR})",
-    )
-    parser.add_argument(
-        "--output-file",
-        default=DEFAULT_OUTPUT_FILE,
-        help=f"Output JSONL filename (default: {DEFAULT_OUTPUT_FILE})",
-    )
-
-    # Modes
-    parser.add_argument(
-        "--no-warmup",
-        action="store_true",
-        help="Skip JIT warmup",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print configuration without running",
-    )
-    parser.add_argument(
-        "--summarize-only",
-        action="store_true",
-        help="Only summarize existing results",
-    )
+    # Shared arguments from cli_common
+    add_beta_max_args(parser, default_values=DEFAULT_BETA_MAX_VALUES)
+    add_seeds_arg(parser, default=DEFAULT_N_SEEDS)
+    add_device_args(parser)
+    add_execution_args(parser, default_sweeps=N_SWEEPS, default_particles=N_PARTICLES)
+    add_checkpoint_args(parser, default_interval=50)
+    add_output_args(parser, default_file=DEFAULT_OUTPUT_FILE, default_dir=DEFAULT_OUTPUT_DIR)
+    add_control_flags(parser)
 
     args = parser.parse_args()
 
@@ -801,8 +845,8 @@ def main():
     print(f"Seeds: {args.seeds}")
     print(f"Total configurations: {total}")
     print(f"Output: {output_path}")
-    if args.n_workers > 1:
-        print(f"Parallel workers: {args.n_workers}")
+    workers_desc = f"{args.n_workers} (parallel)" if args.n_workers > 1 else "1 (sequential)"
+    print(f"Workers: {workers_desc}")
     print("=" * 60)
 
     if args.dry_run:
@@ -836,6 +880,7 @@ def main():
             n_sweeps=args.n_sweeps,
             n_particles=args.n_particles,
             n_workers=args.n_workers,
+            checkpoint_interval_sweeps=args.checkpoint_interval_sweeps,
         )
         all_results.extend(results)
 

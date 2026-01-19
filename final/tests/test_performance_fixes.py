@@ -190,18 +190,22 @@ class TestParallelSequentialEquivalence:
             torch.manual_seed(42)
             np.random.seed(42)
             results_seq = run_eps_loc_experiments(
-                **common_args,
+                **common_args,  # type: ignore[arg-type]
                 output_path=output_seq,
                 n_workers=1,
             )
 
             # Set same seeds and run parallel
+            # Note: parallel_context_collection=False ensures contexts are collected
+            # in the same order as sequential, so results should match exactly.
+            # The parallel context collection feature is tested separately.
             torch.manual_seed(42)
             np.random.seed(42)
             results_par = run_eps_loc_experiments(
-                **common_args,
+                **common_args,  # type: ignore[arg-type]
                 output_path=output_par,
                 n_workers=2,
+                parallel_context_collection=False,
             )
 
             # Sort by (k_fraction, seed) for comparison

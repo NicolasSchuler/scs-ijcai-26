@@ -14,6 +14,8 @@ from functools import lru_cache
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Mapping, get_args
 
+from final._types import DomainType
+
 # Type for regime I spacing schemes
 RegimeISpacing = Literal["linear_alpha", "geometric_beta", "dense_critical"]
 
@@ -29,7 +31,7 @@ class EpsLocInstanceConfig:
     with reasonable computation time.
     """
 
-    domain: Literal["nqueens", "sat", "gc", "sudoku"]
+    domain: DomainType
     n: int
     label: str
     params: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
@@ -199,12 +201,12 @@ REGIME_I_N_GEOMETRIC_POINTS: int = 10
 # H2: Redundancy correlation - fixed beta, sweep k/Δ
 H2_BETA: float = 5.0
 
-# k/Δ fractions to sweep
+# k/Δ fractions to sweep (25 values)
 # 0.01 = very stochastic, 1.0 = exact evaluation
-# Extended coverage with fine-grained sampling in [0.5, 1.0] range
+# Extended coverage with fine-grained sampling throughout
 K_FRACTIONS: list[float] = [
-    # Low end (stochastic regime)
-    0.01, 0.02, 0.05, 0.10, 0.15, 0.20, 0.30, 0.40,
+    # Low end (stochastic regime, 13 values)
+    0.01, 0.02, 0.03, 0.05, 0.07, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45,
     # High end (fine-grained, 12 values from 0.5 to 1.0)
     0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 0.98, 1.0,
 ]
@@ -213,7 +215,7 @@ K_FRACTIONS: list[float] = [
 DEFAULT_N_MINIBATCHES: int = 100  # R - samples for P̃_i = E_S[P̃_{i,S}]
 DEFAULT_N_CONTEXTS: int = 50  # States from reference chain
 DEFAULT_N_VARS_PER_CONTEXT: int = 10  # Variables to sample per context
-DEFAULT_N_SEEDS: int = 20  # Seeds for statistical significance
+DEFAULT_N_SEEDS: int = 25  # Seeds for statistical significance
 
 # Gibbs chain parameters for context collection
 DEFAULT_N_BURNIN_SWEEPS: int = 100  # Burn-in before collecting
@@ -329,7 +331,7 @@ def compute_critical_beta_for_instance(instance_key: str, device: str = "cpu") -
 
     # Find root using Brent's method
     beta_star = brentq(f, 1e-6, 100.0, xtol=1e-8)
-    return float(beta_star)
+    return float(beta_star)  # type: ignore[arg-type]  # scipy stubs issue
 
 
 def _find_beta_for_alpha_target(
@@ -372,7 +374,7 @@ def _find_beta_for_alpha_target(
         # Target is too high, return critical beta
         return beta_hi
 
-    return float(brentq(f, beta_lo, beta_hi, xtol=1e-10))
+    return float(brentq(f, beta_lo, beta_hi, xtol=1e-10))  # type: ignore[arg-type]  # scipy stubs issue
 
 
 def _compute_geometric_betas(

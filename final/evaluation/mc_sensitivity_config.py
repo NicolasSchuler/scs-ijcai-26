@@ -1,43 +1,20 @@
 """Configuration for MC integration sensitivity experiments.
 
 This module defines:
-- MCSensitivityInstanceConfig: Small instance configurations for MC sensitivity analysis
 - MCSensitivityRunResult: Results from MC sensitivity experiments
 - Constants for experiment parameters (R values, k fractions, MC settings)
 
 The goal is to quantify how sensitive epsilon_loc is to the Monte Carlo sample
 size R (n_minibatches), addressing the reviewer question: "Is R=100 enough?"
+
+Note: mc_sensitivity mode uses ANNEALING_INSTANCES from annealing_config.py
+for instance configuration.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from types import MappingProxyType
-from typing import Any, Literal, Mapping
-
-
-@dataclass(frozen=True)
-class MCSensitivityInstanceConfig:
-    """Configuration for a small instance used in MC sensitivity analysis.
-
-    Small instances are used to enable thorough MC sensitivity evaluation
-    with reasonable computation time. Each instance has a pre-defined set
-    of representative beta values for testing.
-    """
-
-    domain: Literal["nqueens", "sat", "gc", "sudoku"]
-    n: int
-    label: str
-    params: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
-    betas: tuple[float, ...] = ()  # Per-instance representative beta values
-
-    def __post_init__(self) -> None:
-        # Convert mutable dict to immutable MappingProxyType
-        if isinstance(self.params, dict):
-            object.__setattr__(self, "params", MappingProxyType(self.params))
-        # Convert list to tuple for hashability
-        if isinstance(self.betas, list):
-            object.__setattr__(self, "betas", tuple(self.betas))
+from typing import Any
 
 
 @dataclass
@@ -84,6 +61,9 @@ class MCSensitivityRunResult:
     n_variables_per_context: int  # Variables evaluated per context
     context_cache_hash: str  # Identifies which cached contexts were used
 
+    # Instance generation seed (optional; enables multi-instance experiments)
+    instance_seed: int | None = None
+
     # Timestamp (field with default must come last)
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
 
@@ -93,6 +73,7 @@ class MCSensitivityRunResult:
             "instance_label": self.instance_label,
             "domain": self.domain,
             "n": self.n,
+            "instance_seed": self.instance_seed,
             "beta": self.beta,
             "k_fraction": self.k_fraction,
             "n_minibatches": self.n_minibatches,
@@ -112,48 +93,6 @@ class MCSensitivityRunResult:
             "context_cache_hash": self.context_cache_hash,
             "timestamp": self.timestamp,
         }
-
-
-# =============================================================================
-# Instance Registry
-# =============================================================================
-
-# One small instance per domain as specified in the proposal document
-# Beta values are chosen to be in a moderate range where distortions are non-trivial
-MC_SENS_INSTANCES: dict[str, MCSensitivityInstanceConfig] = {
-    # Graph coloring - small Erdos-Renyi graph
-    "gc-50": MCSensitivityInstanceConfig(
-        domain="gc",
-        n=50,
-        label="GC-50",
-        params={"q": 3, "p": 0.15},
-        betas=(5.0,),  # Moderate beta where alpha_bar > 1
-    ),
-    # 3-SAT - small random instance
-    "sat-40": MCSensitivityInstanceConfig(
-        domain="sat",
-        n=40,
-        label="SAT-40",
-        params={"alpha": 3.0},
-        betas=(2.0,),  # Moderate beta
-    ),
-    # Sudoku - 4x4 grid (n=2 -> grid_size=4)
-    "sudoku-4": MCSensitivityInstanceConfig(
-        domain="sudoku",
-        n=2,
-        label="SDK-4x4",
-        params={},
-        betas=(5.0,),  # Moderate beta
-    ),
-    # N-Queens - small board
-    "nq-20": MCSensitivityInstanceConfig(
-        domain="nqueens",
-        n=20,
-        label="NQ-20",
-        params={},
-        betas=(2.0,),  # Moderate beta where tau=1.0
-    ),
-}
 
 
 # =============================================================================

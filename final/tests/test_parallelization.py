@@ -33,9 +33,8 @@ from final.evaluation.eps_loc_config import EpsLocRunResult
 class TestDeterministicSeeding:
     """Tests for _compute_deterministic_seed() function.
 
-    The counter-based seeding strategy uses: seed_idx * 10000 + int(beta * 100)
-    This ensures reproducibility within the same (seed_idx, beta) pair while
-    maintaining backwards compatibility with the original sequential code.
+    Seeding must be deterministic and collision-resistant for densely spaced
+    betas (e.g. regime-I grids).
     """
 
     def test_same_inputs_produce_same_seed(self):
@@ -67,7 +66,7 @@ class TestDeterministicSeeding:
         )
 
     def test_seed_in_valid_range(self):
-        """Seeds should be in valid range [0, 2^31)."""
+        """Seeds should be in valid numpy range [0, 2^32)."""
         from final.evaluation.eps_loc_runner import _compute_deterministic_seed
 
         test_cases = [
@@ -79,43 +78,61 @@ class TestDeterministicSeeding:
 
         for seed_idx, beta in test_cases:
             seed = _compute_deterministic_seed(seed_idx, beta)
-            assert 0 <= seed < 2**31, f"Seed {seed} out of range for seed_idx={seed_idx}, beta={beta}"
+            assert 0 <= seed < 2**32, (
+                f"Seed {seed} out of range for seed_idx={seed_idx}, beta={beta}"
+            )
 
-    def test_float_precision_stability(self):
-        """Close float values should produce consistent results with int() truncation."""
+    def test_close_betas_produce_different_seeds(self):
+        """Close float values should not collide (regime-I beta grids)."""
         from final.evaluation.eps_loc_runner import _compute_deterministic_seed
 
-        # int(beta * 100) truncates, so 2.009 and 2.0 both give 200
         seed1 = _compute_deterministic_seed(0, 2.009)
         seed2 = _compute_deterministic_seed(0, 2.0)
+        assert seed1 != seed2
 
-        # Same because int(2.009 * 100) = int(200.9) = 200 = int(2.0 * 100)
-        assert seed1 == seed2, "Small float differences should produce same seed due to int() truncation"
 
-    def test_counter_based_formula(self):
-        """Verify the counter-based formula: seed_idx * 10000 + int(beta * 100)."""
-        from final.evaluation.eps_loc_runner import _compute_deterministic_seed
+class TestMCSensitivityDeterministicSeeding:
+    def test_close_betas_do_not_collide(self):
+        from final.evaluation.mc_sensitivity_runner import _compute_mc_sens_run_seed
 
-        # Manual calculation
-        seed_idx = 5
-        beta = 2.5
-        expected = seed_idx * 10000 + int(beta * 100)  # 50000 + 250 = 50250
+        s1 = _compute_mc_sens_run_seed(123, 2.0, 0)
+        s2 = _compute_mc_sens_run_seed(123, 2.009, 0)
+        assert s1 != s2
 
-        actual = _compute_deterministic_seed(seed_idx, beta)
+    def test_different_r_changes_seed(self):
+        from final.evaluation.mc_sensitivity_runner import _compute_mc_sens_run_seed
 
-        assert actual == expected, f"Formula mismatch: expected {expected}, got {actual}"
+        s1 = _compute_mc_sens_run_seed(123, 2.0, 0)
+        s2 = _compute_mc_sens_run_seed(123, 2.0, 1)
+        assert s1 != s2
 
-    def test_sequential_seeds_have_large_gaps(self):
-        """Sequential seed_idx values should have 10000 gaps (for beta stability)."""
-        from final.evaluation.eps_loc_runner import _compute_deterministic_seed
+    def test_seed_in_valid_range(self):
+        from final.evaluation.mc_sensitivity_runner import _compute_mc_sens_run_seed
 
-        beta = 2.0
-        seeds = [_compute_deterministic_seed(i, beta) for i in range(5)]
+        seed = _compute_mc_sens_run_seed(123, 2.0, 0)
+        assert 0 <= seed < 2**32
 
-        # Check gaps are 10000 (allowing for different betas within same seed_idx)
-        for i in range(len(seeds) - 1):
-            gap = seeds[i + 1] - seeds[i]
-            assert gap == 10000, f"Expected 10000 gap, got {gap}"
+
+class TestSubsetMarginalDeterministicSeeding:
+    def test_close_betas_do_not_collide(self):
+        from final.evaluation.subset_marginal_runner import _compute_subset_run_seed
+
+        s1 = _compute_subset_run_seed("inst-a", 0, 2.0)
+        s2 = _compute_subset_run_seed("inst-a", 0, 2.009)
+        assert s1 != s2
+
+    def test_different_instances_do_not_collide(self):
+        from final.evaluation.subset_marginal_runner import _compute_subset_run_seed
+
+        s1 = _compute_subset_run_seed("inst-a", 0, 2.0)
+        s2 = _compute_subset_run_seed("inst-b", 0, 2.0)
+        assert s1 != s2
+
+    def test_seed_in_valid_range(self):
+        from final.evaluation.subset_marginal_runner import _compute_subset_run_seed
+
+        seed = _compute_subset_run_seed("inst-a", 0, 2.0)
+        assert 0 <= seed < 2**32
 
 
 class TestSeedingReproducibility:
@@ -171,6 +188,7 @@ class TestEpsLocTaskDataclass:
         from final.evaluation.eps_loc_runner import _EpsLocTask
 
         task = _EpsLocTask(
+            task_id=0,
             instance_label="TEST",
             domain="nqueens",
             n=8,
@@ -201,6 +219,7 @@ class TestEpsLocTaskDataclass:
         from final.evaluation.eps_loc_runner import _EpsLocTask
 
         task = _EpsLocTask(
+            task_id=0,
             instance_label="TEST",
             domain="nqueens",
             n=8,
@@ -280,175 +299,6 @@ class TestContextSerialization:
 # =============================================================================
 # File Locking Tests
 # =============================================================================
-
-
-class TestFileLocking:
-    """Tests for _append_result_locked() function."""
-
-    def test_single_write_succeeds(self, tmp_path):
-        """Single write should succeed without issues."""
-        from final.evaluation.eps_loc_runner import _append_result_locked
-
-        output_path = tmp_path / "test.jsonl"
-
-        result = EpsLocRunResult(
-            instance_label="TEST",
-            domain="nqueens",
-            n=8,
-            beta=2.0,
-            k_fraction=0.5,
-            seed=0,
-            eps_loc_mean=0.05,
-            eps_loc_std=0.01,
-            eps_loc_p95=0.08,
-            eps_loc_max=0.10,
-            sigma_i2_mean=0.2,
-            sigma_i2_max=0.25,
-            delta_max=10,
-            alpha_bar=0.8,
-            tau=0.5,
-            n_contexts=50,
-            n_variables_per_context=10,
-            n_minibatches=100,
-        )
-
-        _append_result_locked(result, output_path)
-
-        # Verify file was created and contains valid JSON
-        assert output_path.exists()
-        with open(output_path) as f:
-            line = f.readline()
-            data = json.loads(line)
-            assert data["instance_label"] == "TEST"
-
-    def test_multiple_sequential_writes(self, tmp_path):
-        """Multiple sequential writes should all succeed."""
-        from final.evaluation.eps_loc_runner import _append_result_locked
-
-        output_path = tmp_path / "test.jsonl"
-
-        for i in range(5):
-            result = EpsLocRunResult(
-                instance_label=f"TEST-{i}",
-                domain="nqueens",
-                n=8,
-                beta=2.0,
-                k_fraction=0.5,
-                seed=i,
-                eps_loc_mean=0.05,
-                eps_loc_std=0.01,
-                eps_loc_p95=0.08,
-                eps_loc_max=0.10,
-                sigma_i2_mean=0.2,
-                sigma_i2_max=0.25,
-                delta_max=10,
-                alpha_bar=0.8,
-                tau=0.5,
-                n_contexts=50,
-                n_variables_per_context=10,
-                n_minibatches=100,
-            )
-            _append_result_locked(result, output_path)
-
-        # Verify all lines present
-        with open(output_path) as f:
-            lines = f.readlines()
-        assert len(lines) == 5
-
-        # Verify each line is valid JSON
-        for i, line in enumerate(lines):
-            data = json.loads(line)
-            assert data["instance_label"] == f"TEST-{i}"
-
-    def test_concurrent_writes_with_threads(self, tmp_path):
-        """Concurrent writes from threads should not corrupt file."""
-        from final.evaluation.eps_loc_runner import _append_result_locked
-
-        output_path = tmp_path / "test.jsonl"
-        n_threads = 10
-        results_per_thread = 5
-
-        def write_results(thread_id: int) -> None:
-            for i in range(results_per_thread):
-                result = EpsLocRunResult(
-                    instance_label=f"THREAD-{thread_id}-{i}",
-                    domain="nqueens",
-                    n=8,
-                    beta=2.0,
-                    k_fraction=0.5,
-                    seed=thread_id * 100 + i,
-                    eps_loc_mean=0.05,
-                    eps_loc_std=0.01,
-                    eps_loc_p95=0.08,
-                    eps_loc_max=0.10,
-                    sigma_i2_mean=0.2,
-                    sigma_i2_max=0.25,
-                    delta_max=10,
-                    alpha_bar=0.8,
-                    tau=0.5,
-                    n_contexts=50,
-                    n_variables_per_context=10,
-                    n_minibatches=100,
-                )
-                _append_result_locked(result, output_path)
-
-        threads = [
-            threading.Thread(target=write_results, args=(i,))
-            for i in range(n_threads)
-        ]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-
-        # Verify all lines present and valid
-        with open(output_path) as f:
-            lines = f.readlines()
-
-        assert len(lines) == n_threads * results_per_thread, (
-            f"Expected {n_threads * results_per_thread} lines, got {len(lines)}"
-        )
-
-        # Verify each line is valid JSON (no corruption)
-        labels_seen = set()
-        for line in lines:
-            data = json.loads(line)  # Should not raise
-            labels_seen.add(data["instance_label"])
-
-        assert len(labels_seen) == n_threads * results_per_thread, (
-            "Some results may have been lost or duplicated"
-        )
-
-    def test_creates_parent_directories(self, tmp_path):
-        """Should create parent directories if they don't exist."""
-        from final.evaluation.eps_loc_runner import _append_result_locked
-
-        output_path = tmp_path / "nested" / "path" / "test.jsonl"
-
-        result = EpsLocRunResult(
-            instance_label="TEST",
-            domain="nqueens",
-            n=8,
-            beta=2.0,
-            k_fraction=0.5,
-            seed=0,
-            eps_loc_mean=0.05,
-            eps_loc_std=0.01,
-            eps_loc_p95=0.08,
-            eps_loc_max=0.10,
-            sigma_i2_mean=0.2,
-            sigma_i2_max=0.25,
-            delta_max=10,
-            alpha_bar=0.8,
-            tau=0.5,
-            n_contexts=50,
-            n_variables_per_context=10,
-            n_minibatches=100,
-        )
-
-        _append_result_locked(result, output_path)
-
-        assert output_path.exists()
 
 
 # =============================================================================
@@ -588,6 +438,7 @@ class TestWorkerFunction:
 
         # Build a task
         task = _EpsLocTask(
+            task_id=0,
             instance_label="NQ-3",
             domain="nqueens",
             n=tiny_nqueens_n,

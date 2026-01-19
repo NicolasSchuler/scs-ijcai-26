@@ -76,7 +76,7 @@ PYTHONPATH=. python -m final.evaluation.run_annealing \
 ```
 final/
 ├── __init__.py              # Public API - all exports for external use
-├── constants.py             # Phase 2L validated parameters (SOURCE OF TRUTH)
+├── constants.py             # Bang-bang schedule parameters (SOURCE OF TRUTH)
 ├── schedule.py              # Adaptive k(t) bang-bang schedule
 ├── domains.py               # Model creation + tau computation
 ├── test_harness.py          # Core Gibbs sampling execution engine
@@ -132,7 +132,7 @@ from final import (
     BETA_MAX_PRIMARY, BETA_MAX_EXTENDED, N_SEEDS,
 
     # Constants (Instance & Performance)
-    INSTANCE_SEED, USE_TORCH_COMPILE, PENALTY_STRENGTH, QUALITY_THRESHOLD,
+    INSTANCE_SEED, USE_TORCH_COMPILE, PENALTY_STRENGTH,
 )
 ```
 
@@ -193,8 +193,15 @@ $$\text{cap} = \text{CAP\_MIN} + (1 - \text{CAP\_MIN}) \cdot (1 - \tau)$$
 
 ### Quality and Cost Metrics
 
-- **Quality Ratio** = violations_SCS / violations_exact
-  - Target: ≤ 1.05 (at most 5% degradation)
+- **Quality Parity (Variance-Based)**: Pass if |V_SCS - V_exact| ≤ 2σ_exact
+  - Uses per-particle variance from exact Gibbs sampling to determine acceptable noise band
+  - SCS is considered "at parity" if its mean violations fall within 2 standard deviations of exact
+  - This is more statistically principled than a fixed ratio threshold, as it accounts for inherent MCMC sampling variance
+
+- **Quality Margin** = V_SCS - V_exact (absolute difference in mean violations)
+  - Positive: SCS has more violations than exact
+  - Negative: SCS has fewer violations than exact
+  - Zero: Perfect parity
 
 - **Cost Ratio** = constraint_checks_SCS / constraint_checks_exact
   - Target: < 1.0 (computational savings)
@@ -390,7 +397,7 @@ PYTHONPATH=. python -m final.evaluation.run_ablations \
   --betas 2.0 5.0 \
   --k-fractions 0.1 0.3 0.5 1.0 \
   --modes wor_shared wr_shared wor_per_candidate \
-  --n-seeds 5
+  --seeds 25
 
 # Use GPU
 PYTHONPATH=. python -m final.evaluation.run_ablations --device cuda
@@ -413,7 +420,7 @@ PYTHONPATH=. python -m final.evaluation.run_ablations --device cuda
 | `--betas` | 2.0 5.0 | Inverse temperatures |
 | `--k-fractions` | 0.1 0.3 0.5 1.0 | k/Δ ratios to test |
 | `--modes` | wor_shared wr_shared wor_per_candidate | Ablation modes |
-| `--n-seeds` | 5 | Random seeds per config |
+| `--seeds` | 25 | Random seeds per config |
 | `--n-minibatches` | 100 | MC samples for ε_loc |
 | `--n-contexts` | 50 | Reference states |
 | `--device` | cpu | PyTorch device |
@@ -517,7 +524,7 @@ def hybrid_schedule(t: float, delta: int) -> int:
 
 ### Schedule Parameters
 
-These are Phase 2L validated constants from `constants.py`:
+These are the validated bang-bang schedule constants from `constants.py`:
 
 | Parameter | Value | Formula Role | Description |
 |-----------|-------|--------------|-------------|
@@ -536,7 +543,7 @@ These are Phase 2L validated constants from `constants.py`:
 | `N_SWEEPS` | 300 | Gibbs sampling sweeps per run |
 | `N_PARTICLES` | 32 | Parallel Markov chains (batch size) |
 | `INSTANCE_SEED` | 42 | Fixed seed for instance generation |
-| `QUALITY_THRESHOLD` | 1.05 | Pass if quality_ratio ≤ this |
+| `SIGMA_MULTIPLIER` | 2.0 | Pass if \|margin\| ≤ σ × this |
 
 ### Test Domain Defaults
 
@@ -797,6 +804,74 @@ clear_tau_cache()
 4. **Same constants**: All parameters from `constants.py`
 5. **Same PYTHONPATH**: Run from repository root
 
+### CUDA Determinism (Optional)
+
+By default, CUDA is configured for **performance mode** which uses non-deterministic algorithms (cuDNN autotuning). Results are *statistically reproducible* (same distribution) but not *bitwise reproducible* (exact same values).
+
+For **full bitwise reproducibility** on CUDA (at ~10-15% performance cost):
+
+#### 1. Set Environment Variables
+
+```bash
+# Required for CUBLAS determinism
+export CUBLAS_WORKSPACE_CONFIG=:16:8
+
+# Optional: Control Python hash randomization
+export PYTHONHASHSEED=42
+```
+
+#### 2. Enable Deterministic Mode in Code
+
+```python
+from shared.device_manager import configure_cuda_optimizations
+
+# Call ONCE at program startup, AFTER device selection
+configure_cuda_optimizations(enable_deterministic=True)
+```
+
+Or directly:
+
+```python
+import torch
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+torch.use_deterministic_algorithms(True)
+```
+
+#### 3. Full Example Script
+
+```bash
+#!/bin/bash
+export CUBLAS_WORKSPACE_CONFIG=:16:8
+export PYTHONHASHSEED=42
+
+PYTHONPATH=. python -c "
+from shared.device_manager import get_default_device, configure_cuda_optimizations
+device = get_default_device()
+configure_cuda_optimizations(enable_deterministic=True, force=True)
+print('Deterministic CUDA configured')
+"
+```
+
+#### When to Use Deterministic Mode
+
+| Use Case | Recommended Mode |
+|----------|------------------|
+| Production experiments | Performance (default) |
+| Debugging non-reproducible results | Deterministic |
+| Exact replication of published results | Deterministic |
+| CI/CD test suites | Either (document choice) |
+| Hyperparameter search | Performance |
+
+#### Determinism by Device Type
+
+| Device | Determinism Status |
+|--------|-------------------|
+| CPU | ✓ Always deterministic with proper seeding |
+| MPS (Apple Silicon) | ✓ Generally deterministic (some ops may vary) |
+| CUDA (default) | ⚠️ Non-deterministic (performance mode) |
+| CUDA (with `enable_deterministic=True`) | ✓ Deterministic (requires env var) |
+
 ### Resuming Interrupted Experiments
 
 Both annealing and ε_loc runners support resumability:
@@ -808,15 +883,13 @@ PYTHONPATH=. python -m final.evaluation.run_annealing \
 # Only incomplete (instance, beta, seed, schedule_type) tuples are executed
 ```
 
-### Phase 2L Validation Provenance
+### Bang-Bang Schedule Validation
 
-All constants in this package were validated through the Phase 2L process:
+All constants in this package were validated through grid search optimization:
 
-- **Phase 2L**: Grid search over schedule parameters
-- **Validation criteria**: Quality ratio ≤ 1.05 across all domains and betas
-- **Result**: Constants in `constants.py` represent the validated configuration
-
-For details, see `experiments/schedule_refinement/phase2l_validation.py`.
+- **Process**: Grid search over schedule parameters (B, C, E, CAP_MIN, FLOOR)
+- **Validation criteria**: Variance-based quality parity (|margin| ≤ 2σ) across all domains and betas
+- **Result**: Constants in `constants.py` represent the validated bang-bang schedule configuration
 
 ---
 

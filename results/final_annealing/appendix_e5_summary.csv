@@ -1,0 +1,4 @@
+Domain,Instances,Total Runs,SCS Mean,Exact Mean,Δ (SCS-Exact),QP Pass Rate,Wilcoxon p
+SAT,5,250,1.71,1.26,0.45,100%,0.0000***
+GC,5,250,3.91,3.61,0.30,100%,0.0000***
+SUDOKU,5,250,5.99,6.01,-0.03,100%,0.5736

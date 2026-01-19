@@ -414,7 +414,70 @@ def generate_paley(
     )
 
 
-GraphType = Literal["erdos_renyi", "holme_kim", "regular_expander", "paley"]
+def generate_planted_colorable(
+    n: int,
+    q: int = 3,
+    edge_density: float = 0.5,
+    seed: int | None = None,
+) -> GraphInstance:
+    """Generate a graph with planted q-coloring.
+
+    Creates a graph that is guaranteed to be q-colorable by construction.
+    This is useful for benchmarking since the chromatic number is known exactly.
+
+    Algorithm:
+    1. Randomly assign each vertex to one of q color classes
+    2. For each pair of vertices in DIFFERENT color classes,
+       add an edge with probability edge_density
+    3. Never add edges within the same color class (guarantees q-colorability)
+
+    Practical note (hardness depends on solver):
+    - Very dense planted graphs can be *easy* for local search / annealing because
+      local energy signals are strong and quickly guide vertices to compatible colors.
+    - The more challenging regime is often at lower edge_density (sparser graphs),
+      where local signals are weaker and annealing needs sufficient β / sweeps.
+
+    Args:
+        n: Number of vertices
+        q: Number of colors (chromatic number upper bound, typically exact)
+        edge_density: Probability of edge between vertices in different classes
+                     (0.5 = half of possible inter-class edges exist)
+        seed: Random seed for reproducibility
+
+    Returns:
+        GraphInstance with planted q-coloring structure.
+        The n_colors field is set to q (the planted chromatic number).
+    """
+    if seed is not None:
+        random.seed(seed)
+
+    if q < 2:
+        raise ValueError(f"q must be at least 2, got {q}")
+    if not 0 < edge_density <= 1:
+        raise ValueError(f"edge_density must be in (0, 1], got {edge_density}")
+
+    # Step 1: Randomly assign vertices to color classes
+    color_assignment = [random.randint(0, q - 1) for _ in range(n)]
+
+    # Step 2: Add edges between vertices in different color classes
+    edges = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            # Only add edge if vertices are in DIFFERENT color classes
+            if color_assignment[i] != color_assignment[j]:
+                if random.random() < edge_density:
+                    edges.append((i, j))
+
+    return GraphInstance(
+        n_vertices=n,
+        edges=edges,
+        n_colors=q,  # Planted chromatic number
+        graph_type="planted_colorable",
+        seed=seed,
+    )
+
+
+GraphType = Literal["erdos_renyi", "holme_kim", "regular_expander", "paley", "planted_colorable"]
 
 
 def generate_graph(
@@ -439,6 +502,7 @@ def generate_graph(
         "holme_kim": generate_holme_kim,
         "regular_expander": generate_regular_expander,
         "paley": generate_paley,
+        "planted_colorable": generate_planted_colorable,
     }
 
     if graph_type not in generators:

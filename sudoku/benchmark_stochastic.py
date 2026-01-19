@@ -142,6 +142,7 @@ def cell_constrained_gibbs_step(
     return new_grid
 
 
+@torch.inference_mode()
 def gibbs_sample(
     model: DirectSudokuModel,
     instance: SudokuInstance,

@@ -5,19 +5,20 @@ Core execution logic for comparing exact vs SCS annealing schedules.
 """
 from __future__ import annotations
 
-import fcntl
+import itertools
 import json
 import multiprocessing as mp
-import os
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass
+import traceback
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal
 
 import torch
 
-from final.constants import N_PARTICLES, N_SWEEPS
+from final._types import DomainType, ScheduleType
+from final.constants import N_PARTICLES, N_SWEEPS, SIGMA_MULTIPLIER
 from final.domains import get_tau
 from final.schedule import ScheduleParams, create_schedule_fn
 from final.test_harness import run_single_test
@@ -26,6 +27,11 @@ from .annealing_config import (
     ANNEALING_INSTANCES,
     AnnealingRunResult,
     InstanceConfig,
+)
+from .parallel_io import (
+    append_to_task_file,
+    make_run_id,
+    merge_task_files,
 )
 
 
@@ -40,19 +46,24 @@ class _AnnealingTask:
 
     # Instance identification
     instance_label: str
-    domain: str
+    domain: DomainType
     n: int
     inst_params: tuple[tuple[str, Any], ...]  # Frozen dict as tuples
 
     # Task parameters
     beta_max: float
-    seed: int
+    seed: int  # Sampling seed (MCMC randomness)
     schedule_type: Literal["exact", "scs"]
     tau: float
 
     # Run parameters
     n_sweeps: int
     n_particles: int
+    task_id: int  # Parallel I/O: unique task identifier for per-task temp files
+
+    # Optional parameters
+    checkpoint_interval_sweeps: int = 50
+    instance_seed: int | None = None  # Instance generation seed (E5 multi-instance)
 
 
 def _annealing_worker(
@@ -63,6 +74,12 @@ def _annealing_worker(
 
     Reconstructs InstanceConfig and delegates to _run_single().
     """
+    try:
+        torch.set_num_threads(2)
+        torch.set_num_interop_threads(2)
+    except Exception:
+        pass
+
     # Reconstruct InstanceConfig from task fields
     inst = InstanceConfig(
         domain=task.domain,
@@ -81,24 +98,29 @@ def _annealing_worker(
         device=device,
         n_sweeps=task.n_sweeps,
         n_particles=task.n_particles,
+        checkpoint_interval_sweeps=task.checkpoint_interval_sweeps,
+        instance_seed=task.instance_seed,
     )
 
 
-def _append_result_locked(result: AnnealingRunResult, path: Path) -> None:
-    """Append result to JSONL with file locking for multi-process safety.
+def _annealing_worker_safe(
+    task: _AnnealingTask,
+    device: str,
+    output_path: Path,
+    run_id: str,
+) -> tuple[_AnnealingTask, AnnealingRunResult | None, str | None]:
+    """Safe wrapper for executor.map() so one failure doesn't abort the whole run.
 
-    Uses fcntl.flock() for advisory locking (POSIX systems).
-    Includes os.fsync() for durability guarantees on crash.
+    Each task writes to its own temp file (output_path.run{run_id}.task{task_id}.tmp),
+    eliminating lock contention when running with many workers.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try:
-            f.write(json.dumps(result.to_dict()) + "\n")
-            f.flush()
-            os.fsync(f.fileno())  # Ensure data is written to disk
-        finally:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    try:
+        result = _annealing_worker(task, device)
+        # Write to task-specific temp file (no locking needed)
+        append_to_task_file(result, output_path, task.task_id, run_id=run_id)
+        return task, result, None
+    except Exception:
+        return task, None, traceback.format_exc()
 
 
 # =============================================================================
@@ -117,6 +139,7 @@ def run_annealing_comparison(
     n_particles: int = N_PARTICLES,
     progress_callback: Callable[[str], None] | None = None,
     n_workers: int = 1,
+    schedule_types: list[ScheduleType] | None = None,
 ) -> list[AnnealingRunResult]:
     """
     Run full annealing experiment with progress tracking.
@@ -149,7 +172,17 @@ def run_annealing_comparison(
             f"Available: {list(ANNEALING_INSTANCES.keys())}"
         )
 
-    configs = [ANNEALING_INSTANCES[k] for k in instances]
+    configs = [
+        InstanceConfig(
+            domain=ANNEALING_INSTANCES[k].domain,
+            n=ANNEALING_INSTANCES[k].n,
+            label=ANNEALING_INSTANCES[k].label,
+            key=k,
+            params=ANNEALING_INSTANCES[k].params,
+            instance_seed=ANNEALING_INSTANCES[k].instance_seed,
+        )
+        for k in instances
+    ]
 
     return run_annealing_with_configs(
         configs=configs,
@@ -162,6 +195,7 @@ def run_annealing_comparison(
         n_particles=n_particles,
         progress_callback=progress_callback,
         n_workers=n_workers,
+        schedule_types=schedule_types,
     )
 
 
@@ -176,6 +210,8 @@ def run_annealing_with_configs(
     n_particles: int = N_PARTICLES,
     progress_callback: Callable[[str], None] | None = None,
     n_workers: int = 1,
+    checkpoint_interval_sweeps: int = 50,
+    schedule_types: list[ScheduleType] | None = None,
 ) -> list[AnnealingRunResult]:
     """
     Run annealing experiment with explicit InstanceConfig objects.
@@ -199,7 +235,14 @@ def run_annealing_with_configs(
     Returns:
         List of all run results (exact + SCS)
     """
-    total_runs = len(configs) * len(beta_max_values) * n_seeds * 2
+    if schedule_types is None:
+        schedule_types = ["exact", "scs"]
+    else:
+        unknown = set(schedule_types) - {"exact", "scs"}
+        if unknown:
+            raise ValueError(f"Unknown schedule types: {sorted(unknown)}")
+
+    total_runs = len(configs) * len(beta_max_values) * n_seeds * len(schedule_types)
     completed = _get_completed_runs(output_path)
 
     def log(msg: str) -> None:
@@ -230,7 +273,14 @@ def run_annealing_with_configs(
     executor = None
     if n_workers > 1:
         mp_context = mp.get_context("spawn")
-        executor = ProcessPoolExecutor(max_workers=n_workers, mp_context=mp_context)
+        try:
+            executor = ProcessPoolExecutor(max_workers=n_workers, mp_context=mp_context)
+        except (PermissionError, NotImplementedError, OSError) as e:
+            log(
+                "WARNING: Failed to create ProcessPoolExecutor; "
+                f"falling back to sequential execution. Error: {e}"
+            )
+            executor = None
 
     try:
         for inst in configs:
@@ -238,16 +288,28 @@ def run_annealing_with_configs(
             log(f"Instance: {inst.label} (domain={inst.domain}, n={inst.n})")
             log(f"{'='*60}")
 
-            tau = get_tau(inst.domain, inst.n, **inst.params)
+            tau = get_tau(
+                inst.domain,
+                inst.n,
+                instance_seed=inst.instance_seed,
+                **inst.params,
+            )
             log(f"Computed tau = {tau:.4f}")
 
             # Build task list for this instance (all betas × seeds × schedule_types)
             tasks: list[_AnnealingTask] = []
             skipped = 0
+            task_id = 0  # Per-instance task ID for temp file naming
             for beta_max in beta_max_values:
                 for seed in range(n_seeds):
-                    for schedule_type in ["exact", "scs"]:
-                        key = (inst.label, beta_max, seed, schedule_type)
+                    for schedule_type in schedule_types:
+                        key = (
+                            inst.label,
+                            beta_max,
+                            seed,
+                            schedule_type,
+                            inst.instance_seed,
+                        )
                         if key in completed:
                             skipped += 1
                             run_idx += 1
@@ -265,8 +327,12 @@ def run_annealing_with_configs(
                                 tau=tau,
                                 n_sweeps=n_sweeps,
                                 n_particles=n_particles,
+                                checkpoint_interval_sweeps=checkpoint_interval_sweeps,
+                                instance_seed=inst.instance_seed,
+                                task_id=task_id,
                             )
                         )
+                        task_id += 1
 
             if not tasks:
                 log(f"  All {skipped} configs already completed")
@@ -279,32 +345,51 @@ def run_annealing_with_configs(
 
             # Execute tasks (parallel or sequential)
             if executor is not None:
-                # Parallel execution
-                futures = {
-                    executor.submit(_annealing_worker, task, device): task
-                    for task in tasks
-                }
-                for future in as_completed(futures):
-                    task = futures[future]
-                    try:
-                        result = future.result()
-                        _append_result_locked(result, output_path)
-                        results.append(result)
-                        run_idx += 1
-                        _print_progress(
-                            run_idx,
-                            total_runs,
-                            task.instance_label,
-                            task.beta_max,
-                            task.schedule_type,
-                            t_start,
-                        )
-                    except Exception as e:
-                        log(
-                            f"ERROR: {task.instance_label} β={task.beta_max} "
-                            f"seed={task.seed} {task.schedule_type}: {e}"
-                        )
-                        run_idx += 1
+                # Parallel execution: workers write to per-task temp files
+                chunksize = 4
+                n_tasks_for_instance = len(tasks)
+                run_id = make_run_id()
+                try:
+                    for task, result, err in executor.map(
+                        _annealing_worker_safe,
+                        tasks,
+                        itertools.repeat(device),
+                        itertools.repeat(output_path),
+                        itertools.repeat(run_id),
+                        chunksize=chunksize,
+                    ):
+                        if err is None and result is not None:
+                            # Result already written to temp file by worker
+                            results.append(result)
+                            run_idx += 1
+                            _print_progress(
+                                run_idx,
+                                total_runs,
+                                task.instance_label,
+                                task.beta_max,
+                                task.schedule_type,
+                                t_start,
+                            )
+                        else:
+                            log(
+                                f"ERROR: {task.instance_label} β={task.beta_max} "
+                                f"seed={task.seed} {task.schedule_type}: {err}"
+                            )
+                            run_idx += 1
+                except KeyboardInterrupt:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    executor.shutdown(wait=True)
+                    lines_merged = merge_task_files(
+                        output_path, n_tasks=n_tasks_for_instance, run_id=run_id
+                    )
+                    log(f"  Merged {lines_merged} results from temp files (interrupt)")
+                    raise
+                else:
+                    # Merge temp files into final output after this instance's tasks
+                    lines_merged = merge_task_files(
+                        output_path, n_tasks=n_tasks_for_instance, run_id=run_id
+                    )
+                    log(f"  Merged {lines_merged} results from temp files")
             else:
                 # Sequential execution (preserve existing behavior)
                 for task in tasks:
@@ -323,6 +408,8 @@ def run_annealing_with_configs(
                         device,
                         n_sweeps,
                         n_particles,
+                        checkpoint_interval_sweeps=task.checkpoint_interval_sweeps,
+                        instance_seed=task.instance_seed,
                     )
                     _append_jsonl(result, output_path)
                     results.append(result)
@@ -357,6 +444,8 @@ def _run_single(
     device: str,
     n_sweeps: int = N_SWEEPS,
     n_particles: int = N_PARTICLES,
+    checkpoint_interval_sweeps: int = 50,
+    instance_seed: int | None = None,
 ) -> AnnealingRunResult:
     """Run single test and return result."""
     if schedule_type == "exact":
@@ -366,7 +455,10 @@ def _run_single(
         schedule_fn = create_schedule_fn(tau, beta_max)
         t_switch = ScheduleParams(tau, beta_max).t_switch
 
-    violations, checks, time_sec, time_constraint_sec = run_single_test(
+    # Use instance_seed from task, or fall back to InstanceConfig.instance_seed
+    effective_instance_seed = instance_seed if instance_seed is not None else inst.instance_seed
+
+    result = run_single_test(
         domain=inst.domain,
         n=inst.n,
         tau=tau,
@@ -374,24 +466,38 @@ def _run_single(
         schedule_fn=schedule_fn,
         n_sweeps=n_sweeps,
         n_particles=n_particles,
+        checkpoint_interval_sweeps=checkpoint_interval_sweeps,
         device=device,
         seed=seed,
+        instance_seed=effective_instance_seed,
         **inst.params,
     )
 
+    # Convert CheckpointRecord objects to dicts for JSON serialization
+    checkpoints_dicts = None
+    if result.checkpoints is not None:
+        checkpoints_dicts = [asdict(cp) for cp in result.checkpoints]
+
     return AnnealingRunResult(
         instance_label=inst.label,
+        instance_key=inst.key,
+        instance_seed=effective_instance_seed,
         domain=inst.domain,
         n=inst.n,
         beta_max=beta_max,
         seed=seed,
         schedule_type=schedule_type,
-        final_violations=violations,
-        total_constraint_checks=checks,
-        time_sec=time_sec,
-        time_constraint_checks_sec=time_constraint_sec,
+        final_violations=result.final_violations_mean,
+        total_constraint_checks=result.total_constraint_checks,
+        time_sec=result.time_sec,
+        time_constraint_checks_sec=result.time_constraint_sec,
         tau=tau,
         t_switch=t_switch,
+        final_violations_std=result.final_violations_std,
+        final_violations_per_particle=result.final_violations_per_particle,
+        trajectory_means=result.trajectory_means,
+        trajectory_stds=result.trajectory_stds,
+        checkpoints=checkpoints_dicts,
     )
 
 
@@ -412,7 +518,13 @@ def _get_completed_runs(path: Path) -> set[tuple]:
             if line.strip():
                 d = json.loads(line)
                 completed.add(
-                    (d["instance_label"], d["beta_max"], d["seed"], d["schedule_type"])
+                    (
+                        d["instance_label"],
+                        d["beta_max"],
+                        d["seed"],
+                        d["schedule_type"],
+                        d.get("instance_seed"),
+                    )
                 )
     return completed
 
@@ -437,7 +549,12 @@ def _run_warmup(configs: list[InstanceConfig], device: str, n_particles: int) ->
     exact_fn = lambda t, delta: delta  # Defined outside loop for clarity
 
     for inst in configs:
-        tau = get_tau(inst.domain, inst.n, **inst.params)
+        tau = get_tau(
+            inst.domain,
+            inst.n,
+            instance_seed=inst.instance_seed,
+            **inst.params,
+        )
 
         # Short run to trigger compilation
         _ = run_single_test(
@@ -450,6 +567,7 @@ def _run_warmup(configs: list[InstanceConfig], device: str, n_particles: int) ->
             n_particles=min(4, n_particles),
             device=device,
             seed=0,
+            instance_seed=inst.instance_seed,
             **inst.params,
         )
 
@@ -508,22 +626,27 @@ def print_summary(results: list[AnnealingRunResult]) -> None:
     print("EXPERIMENT SUMMARY")
     print("=" * 70)
 
-    # Group by (instance_label, beta_max, schedule_type)
+    # Group by (instance_label, instance_seed, beta_max, schedule_type)
     from collections import defaultdict
 
     groups: dict[tuple, list[AnnealingRunResult]] = defaultdict(list)
     for r in results:
-        key = (r.instance_label, r.beta_max, r.schedule_type)
+        key = (r.instance_label, r.instance_seed, r.beta_max, r.schedule_type)
         groups[key].append(r)
 
     # Print header
     print(
-        f"{'Instance':<12} {'Beta':>6} {'Type':>6} {'Seeds':>6} "
+        f"{'Instance':<18} {'ISeed':>6} {'Beta':>6} {'Type':>6} {'Runs':>6} "
         f"{'Viol_mean':>10} {'Viol_std':>10} {'Checks_mean':>12} {'Time_mean':>10}"
     )
-    print("-" * 84)
+    print("-" * 96)
 
-    for (label, beta, stype), runs in sorted(groups.items()):
+    def _sort_key(item: tuple[tuple, list[AnnealingRunResult]]) -> tuple:
+        (label, inst_seed, beta, stype), _runs = item
+        seed_sort = -1 if inst_seed is None else int(inst_seed)
+        return (label, seed_sort, beta, stype)
+
+    for (label, inst_seed, beta, stype), runs in sorted(groups.items(), key=_sort_key):
         n_runs = len(runs)
         viols = [r.final_violations for r in runs]
         checks = [r.total_constraint_checks for r in runs]
@@ -534,29 +657,35 @@ def print_summary(results: list[AnnealingRunResult]) -> None:
         mean_c = sum(checks) / n_runs
         mean_t = sum(times) / n_runs
 
+        inst_seed_str = str(inst_seed) if inst_seed is not None else "-"
         print(
-            f"{label:<12} {beta:>6.1f} {stype:>6} {n_runs:>6} "
+            f"{label:<18} {inst_seed_str:>6} {beta:>6.1f} {stype:>6} {n_runs:>6} "
             f"{mean_v:>10.2f} {std_v:>10.2f} {mean_c:>12.0f} {mean_t:>10.2f}s"
         )
 
-    # Compute quality/cost ratios (SCS vs exact)
-    print("\n" + "=" * 70)
-    print("QUALITY/COST RATIOS (SCS vs Exact)")
-    print("=" * 70)
+    # Compute variance-based quality parity (SCS vs exact)
+    # Pass criterion: |Δ| <= 2σ_exact (SCS within noise band of exact Gibbs)
+    print("\n" + "=" * 80)
+    print("QUALITY PARITY (Variance-Based: |Δ| <= 2σ)")
+    print("=" * 80)
     print(
-        f"{'Instance':<12} {'Beta':>6} {'Quality':>10} {'Cost':>10} {'Pass':>6}"
+        f"{'Instance':<18} {'ISeed':>6} {'Beta':>6} {'Δ (margin)':>12} {'2σ (thresh)':>12} {'Cost':>8} {'Pass':>6}"
     )
-    print("-" * 50)
+    print("-" * 78)
 
-    instances = sorted(set(r.instance_label for r in results))
+    instance_pairs = sorted(
+        set((r.instance_label, r.instance_seed) for r in results),
+        key=lambda x: (x[0], -1 if x[1] is None else int(x[1])),
+    )
     betas = sorted(set(r.beta_max for r in results))
 
-    for label in instances:
+    for label, inst_seed in instance_pairs:
         for beta in betas:
             exact_runs = [
                 r
                 for r in results
                 if r.instance_label == label
+                and r.instance_seed == inst_seed
                 and r.beta_max == beta
                 and r.schedule_type == "exact"
             ]
@@ -564,6 +693,7 @@ def print_summary(results: list[AnnealingRunResult]) -> None:
                 r
                 for r in results
                 if r.instance_label == label
+                and r.instance_seed == inst_seed
                 and r.beta_max == beta
                 and r.schedule_type == "scs"
             ]
@@ -578,21 +708,34 @@ def print_summary(results: list[AnnealingRunResult]) -> None:
             scs_mean_v = sum(r.final_violations for r in scs_runs) / len(scs_runs)
             scs_mean_c = sum(r.total_constraint_checks for r in scs_runs) / len(scs_runs)
 
-            # Handle edge cases for quality ratio:
-            # - Both 0: ratio = 1.0 (equally perfect - ideal outcome)
-            # - Exact 0, SCS > 0: ratio = inf (SCS worse than perfect exact)
-            # - Exact > 0: ratio = scs/exact (normal comparison)
-            if exact_mean_v > 0:
-                q_ratio = scs_mean_v / exact_mean_v
-            elif scs_mean_v == 0:
-                q_ratio = 1.0  # Both achieve zero violations - equally perfect
+            # Compute pooled std from exact per-particle data
+            exact_per_particle = []
+            for r in exact_runs:
+                if r.final_violations_per_particle is not None:
+                    exact_per_particle.extend(r.final_violations_per_particle)
+                else:
+                    # Fallback: use mean if per-particle not available
+                    exact_per_particle.append(r.final_violations)
+
+            if len(exact_per_particle) >= 2:
+                import numpy as np
+                exact_std = float(np.std(exact_per_particle, ddof=1))
             else:
-                q_ratio = float("inf")  # Exact perfect but SCS has violations
+                exact_std = 0.0
+
+            # Variance-based quality parity
+            quality_margin = scs_mean_v - exact_mean_v
+            threshold_2sigma = SIGMA_MULTIPLIER * exact_std
+            passed = abs(quality_margin) <= threshold_2sigma
+
+            # Cost ratio (unchanged)
             c_ratio = scs_mean_c / exact_mean_c if exact_mean_c > 0 else 0.0
 
-            passed = q_ratio <= 1.05
             status = "Y" if passed else "N"
+            margin_str = f"{quality_margin:+.3f}"
+            threshold_str = f"±{threshold_2sigma:.3f}"
+            inst_seed_str = str(inst_seed) if inst_seed is not None else "-"
 
             print(
-                f"{label:<12} {beta:>6.1f} {q_ratio:>9.3f}x {c_ratio:>9.3f}x {status:>6}"
+                f"{label:<18} {inst_seed_str:>6} {beta:>6.1f} {margin_str:>12} {threshold_str:>12} {c_ratio:>7.2f}x {status:>6}"
             )

@@ -11,8 +11,6 @@ from final.evaluation.mc_sensitivity_config import (
     DEFAULT_MC_SENS_N_CONTEXTS,
     DEFAULT_MC_SENS_N_VARS_PER_CONTEXT,
     DEFAULT_R_VALUES,
-    MC_SENS_INSTANCES,
-    MCSensitivityInstanceConfig,
     MCSensitivityRunResult,
 )
 from final.evaluation.mc_sensitivity_runner import (
@@ -27,38 +25,6 @@ from final.evaluation.mc_sensitivity_runner import (
 
 class TestMCSensitivityConfig:
     """Test configuration classes and constants."""
-
-    def test_instance_config_immutable(self):
-        """MCSensitivityInstanceConfig should be frozen (immutable)."""
-        config = MCSensitivityInstanceConfig(
-            domain="gc",
-            n=50,
-            label="GC-50",
-            params={"q": 3},
-            betas=(5.0,),
-        )
-        with pytest.raises(AttributeError):
-            config.n = 100
-
-    def test_instance_config_default_params(self):
-        """MCSensitivityInstanceConfig should have empty params by default."""
-        config = MCSensitivityInstanceConfig(
-            domain="nqueens",
-            n=20,
-            label="NQ-20",
-        )
-        assert dict(config.params) == {}
-        assert config.betas == ()
-
-    def test_mc_sens_instances_registry(self):
-        """MC_SENS_INSTANCES should contain expected instances."""
-        expected = {"gc-50", "sat-40", "sudoku-4", "nq-20"}
-        assert set(MC_SENS_INSTANCES.keys()) == expected
-
-    def test_mc_sens_instances_have_betas(self):
-        """Each instance should have at least one beta value."""
-        for key, config in MC_SENS_INSTANCES.items():
-            assert len(config.betas) >= 1, f"{key} has no betas"
 
     def test_default_r_values(self):
         """DEFAULT_R_VALUES should contain expected values."""
@@ -227,7 +193,7 @@ class TestCachedContextBundle:
             seed=42,
         )
         with pytest.raises(AttributeError):
-            bundle.n_contexts = 30
+            bundle.n_contexts = 30  # type: ignore[misc]  # Intentional mutation test
 
 
 class TestCompletedConfigs:
@@ -273,7 +239,7 @@ class TestCompletedConfigs:
                 f.write(json.dumps(result.to_dict()) + "\n")
 
             completed = get_completed_mc_sens_configs(path)
-            assert ("GC-50", 5.0, 0.1, 100, 0) in completed
+            assert ("GC-50", None, 5.0, 0.1, 100, 0) in completed
 
 
 class TestLoadResults:
@@ -340,19 +306,19 @@ class TestCLIIntegration:
         assert args.r_values == [25, 50, 100]
 
     def test_parser_accepts_mc_sens_params(self):
-        """Verify parser accepts MC sensitivity specific parameters."""
+        """Verify parser accepts MC sensitivity parameters (now shared with eps_loc)."""
         from final.evaluation.run_annealing import create_parser
 
         parser = create_parser()
         args = parser.parse_args([
             "--mode", "mc_sensitivity",
-            "--mc-sens-contexts", "30",
-            "--mc-sens-vars-per-context", "10",
-            "--mc-sens-seeds", "5",
+            "--n-contexts", "30",
+            "--n-vars-per-context", "10",
+            "--seeds", "5",
         ])
-        assert args.mc_sens_n_contexts == 30
-        assert args.mc_sens_n_vars_per_context == 10
-        assert args.mc_sens_eps_loc_seeds == 5
+        assert args.n_contexts == 30
+        assert args.n_vars_per_context == 10
+        assert args.seeds == 5
 
     def test_dry_run_mode(self):
         """Verify --dry-run works with mc_sensitivity mode."""
@@ -379,7 +345,7 @@ class TestMCSensitivityIntegration:
 
             # Run with minimal settings for speed
             results = run_mc_sensitivity_experiments(
-                instances=["nq-20"],  # Smallest instance
+                instances=["nq-50"],  # Smallest nqueens instance in ANNEALING_INSTANCES
                 betas=[2.0],
                 k_fractions=[0.1],
                 r_values=[25],
@@ -399,9 +365,9 @@ class TestMCSensitivityIntegration:
             result = results[0]
 
             # Check key fields
-            assert result.instance_label == "NQ-20"
+            assert result.instance_label == "NQ-50"
             assert result.domain == "nqueens"
-            assert result.n == 20
+            assert result.n == 50
             assert result.beta == 2.0
             assert result.k_fraction == 0.1
             assert result.n_minibatches == 25
@@ -433,7 +399,7 @@ class TestMCSensitivityIntegration:
 
             # Run with multiple R values
             results = run_mc_sensitivity_experiments(
-                instances=["nq-20"],
+                instances=["nq-50"],
                 betas=[2.0],
                 k_fractions=[0.1],
                 r_values=[25, 50],  # Two R values

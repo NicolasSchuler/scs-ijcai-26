@@ -132,17 +132,19 @@ def bit_flip_gibbs_step(
         # This ensures consistency with exact distribution computation
         energies = energies / model.penalty_strength
 
-        # Convert to probabilities (lower energy = higher probability)
-        # π(x) ∝ exp(-E(x)/T) where E(x) = violation count
-        probs = torch.softmax(-energies / temperature, dim=1)
+        # Convert to probabilities using sigmoid (faster than softmax for binary)
+        # P(val=1) = σ((E[0] - E[1]) / T) = 1 / (1 + exp((E[1] - E[0]) / T))
+        delta_E = (energies[:, 0] - energies[:, 1]) / temperature
+        probs_one = torch.sigmoid(delta_E)
 
         # Sample value
-        vals = (torch.rand(batch_size, device=device) < probs[:, 1]).float()
+        vals = (torch.rand(batch_size, device=device) < probs_one).float()
         new_assignment[:, var] = vals
 
     return new_assignment
 
 
+@torch.inference_mode()
 def gibbs_sample(
     model: DirectSATModel,
     instance: SATInstance,
@@ -218,9 +220,11 @@ def gibbs_sample(
                 )
 
             local_energies = model.compute_local_energy(v, var_idx)
-            probs = torch.softmax(-beta * local_energies, dim=1)
-            sampled_vals = torch.multinomial(probs, 1).squeeze(1)
-            v[:, var_idx] = sampled_vals.float()
+            # Binary sigmoid sampling: P(val=1) = σ(β * (E[0] - E[1]))
+            delta_E = beta * (local_energies[:, 0] - local_energies[:, 1])
+            probs_one = torch.sigmoid(delta_E)
+            sampled_vals = (torch.rand(batch_size, device=device) < probs_one).float()
+            v[:, var_idx] = sampled_vals
 
             if stochastic_sample_size is not None:
                 restore_sampling(model, saved_indices, saved_scale)
