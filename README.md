@@ -1,8 +1,13 @@
-# Stochastic Constraint Sampling (SCS) - IJCAI-26
+# Stochastic Constraint Sampling (SCS)
 
-> Experiment infrastructure for reproducing paper results.
+> Experiment infrastructure for reproducing the results of the manuscript
+> **"Stochastic Constraint Sampling for Energy-Based Constraint Satisfaction Problems: A Two-Stage Analysis"**.
 
-This repository provides a complete, self-contained infrastructure for running the experiments in our IJCAI-26 paper on Stochastic Constraint Sampling. SCS reduces the computational cost of Gibbs sampling for combinatorial optimization by adaptively sampling constraints instead of evaluating all of them at each step.
+**Authors:** Nicolas Schuler, Vincenzo Scotti, Raffaela Mirandola — Karlsruhe Institute of Technology (KIT)
+
+**Preprint:** submitted to arXiv; the link will be added here once it is released.
+
+This repository provides a complete, self-contained infrastructure for running the experiments in our manuscript on Stochastic Constraint Sampling. SCS reduces the computational cost of Gibbs sampling for combinatorial optimization by adaptively sampling constraints instead of evaluating all of them at each step.
 
 ## Table of Contents
 
@@ -24,6 +29,8 @@ This repository provides a complete, self-contained infrastructure for running t
 - [Diagnostics](#diagnostics)
 - [Testing](#testing)
 - [Reproducibility](#reproducibility)
+- [License](#license)
+- [Citation](#citation)
 
 ---
 
@@ -1071,13 +1078,19 @@ See the main repository LICENSE file.
 
 ## Citation
 
-If you use this code, please cite our IJCAI-26 paper:
+If you use this code, please cite our manuscript:
+
+> Nicolas Schuler, Vincenzo Scotti, and Raffaela Mirandola.
+> *Stochastic Constraint Sampling for Energy-Based Constraint Satisfaction Problems: A Two-Stage Analysis.*
+> Karlsruhe Institute of Technology (KIT), 2026. Preprint, submitted to arXiv.
 
 ```bibtex
-@inproceedings{scs2026,
-  title={Stochastic Constraint Sampling for Combinatorial Optimization},
-  author={...},
-  booktitle={Proceedings of IJCAI-26},
-  year={2026}
+@misc{schuler2026scs,
+  title  = {Stochastic Constraint Sampling for Energy-Based Constraint Satisfaction Problems: A Two-Stage Analysis},
+  author = {Schuler, Nicolas and Scotti, Vincenzo and Mirandola, Raffaela},
+  year   = {2026},
+  note   = {Preprint, submitted to arXiv}
 }
 ```
+
+The arXiv identifier and DOI will be added here once the preprint is released. Citation metadata is also available in [`CITATION.cff`](CITATION.cff).

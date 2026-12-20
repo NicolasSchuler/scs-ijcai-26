@@ -1,0 +1,43 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the accompanying manuscript."
+type: software
+title: "Stochastic Constraint Sampling (SCS): Experiment Infrastructure"
+abstract: >-
+  Experiment infrastructure for reproducing the results of the manuscript
+  "Stochastic Constraint Sampling for Energy-Based Constraint Satisfaction
+  Problems: A Two-Stage Analysis".
+authors:
+  - family-names: Schuler
+    given-names: Nicolas
+    affiliation: "Karlsruhe Institute of Technology (KIT)"
+  - family-names: Scotti
+    given-names: Vincenzo
+    affiliation: "Karlsruhe Institute of Technology (KIT)"
+  - family-names: Mirandola
+    given-names: Raffaela
+    affiliation: "Karlsruhe Institute of Technology (KIT)"
+repository-code: "https://github.com/NicolasSchuler/scs-ijcai-26"
+license: MIT
+keywords:
+  - stochastic constraint sampling
+  - constraint satisfaction problems
+  - energy-based models
+  - Gibbs sampling
+preferred-citation:
+  type: unpublished
+  title: "Stochastic Constraint Sampling for Energy-Based Constraint Satisfaction Problems: A Two-Stage Analysis"
+  authors:
+    - family-names: Schuler
+      given-names: Nicolas
+      affiliation: "Karlsruhe Institute of Technology (KIT)"
+    - family-names: Scotti
+      given-names: Vincenzo
+      affiliation: "Karlsruhe Institute of Technology (KIT)"
+    - family-names: Mirandola
+      given-names: Raffaela
+      affiliation: "Karlsruhe Institute of Technology (KIT)"
+  year: 2026
+  notes: "Preprint, submitted to arXiv"
+  # Once the preprint is released, add its identifiers here, for example:
+  # doi: "10.48550/arXiv.<arXiv identifier>"
+  # url: "https://arxiv.org/abs/<arXiv identifier>"
